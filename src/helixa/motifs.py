@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.resources as importlib_resources
 import re
 import urllib.request
@@ -14,7 +15,7 @@ import numpy as np
 import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
 
-from helixa.encoding import BASE_LUT, validate_dna_sequence
+from helixa.encoding import _BASE_BYTES_TABLE, validate_dna_sequence
 
 JASPAR_VERTEBRATES_CORE_MEME_URL: str = (
     "https://jaspar.elixir.no/download/data/2024/CORE/"
@@ -35,6 +36,11 @@ _HIT_COLUMNS = [
     "role",
 ]
 
+_COMPILED_CACHE_MAX = 8
+_COMPILED_READONLY_CACHE: dict[
+    tuple[tuple[tuple[int, str, str], ...], float], CompiledMotifSet
+] = {}
+
 
 @dataclass(frozen=True)
 class MotifPWM:
@@ -44,6 +50,104 @@ class MotifPWM:
     alt_name: str
     matrix: np.ndarray
     consensus: str
+
+
+@dataclass(frozen=True)
+class _CompiledWidthGroup:
+    width: int
+    motif_indices: tuple[int, ...]
+    names: tuple[str, ...]
+    alt_names: tuple[str, ...]
+    w_mat: np.ndarray  # shape (4 * w, 2 * M_w), float64 contiguous
+    min_s: np.ndarray  # shape (1, 2 * M_w), float64
+    denom: np.ndarray  # shape (1, 2 * M_w), float64
+
+
+@dataclass(frozen=True)
+class CompiledMotifSet:
+    """Precomputed width-grouped log-odds matrices for BLAS ``dgemm`` PWM scanning."""
+
+    pseudocount: float
+    groups: tuple[_CompiledWidthGroup, ...]
+
+
+def compile_motifs(
+    motifs: Sequence[MotifPWM], pseudocount: float = 0.01
+) -> CompiledMotifSet:
+    """Precompile a motif collection into width-grouped log-odds matrices for fast scanning."""
+    by_width: dict[int, list[tuple[int, MotifPWM]]] = {}
+    for m_idx, motif in enumerate(motifs):
+        w = int(motif.matrix.shape[0])
+        by_width.setdefault(w, []).append((m_idx, motif))
+
+    groups: list[_CompiledWidthGroup] = []
+    for w, entries in by_width.items():
+        m_cnt = len(entries)
+        w_mat = np.empty((4 * w, 2 * m_cnt), dtype=np.float64)
+        min_s = np.empty((1, 2 * m_cnt), dtype=np.float64)
+        denom = np.empty((1, 2 * m_cnt), dtype=np.float64)
+        motif_indices: list[int] = []
+        names: list[str] = []
+        alt_names: list[str] = []
+
+        for j, (m_idx, motif) in enumerate(entries):
+            ppm = motif.matrix + pseudocount
+            ppm = ppm / ppm.sum(axis=1, keepdims=True)
+            lo_fwd = np.log2(ppm / 0.25)
+            lo_rev = lo_fwd[::-1, ::-1]
+            mn = float(lo_fwd.min(axis=1).sum())
+            mx = float(lo_fwd.max(axis=1).sum())
+            dn = max(mx - mn, 1e-8)
+
+            # Store (4, w) transposed so sliding_window_view(oh, w, axis=0) matches without copy
+            w_mat[:, 2 * j] = lo_fwd.T.reshape(4 * w)
+            w_mat[:, 2 * j + 1] = lo_rev.T.reshape(4 * w)
+            min_s[0, 2 * j] = mn
+            min_s[0, 2 * j + 1] = mn
+            denom[0, 2 * j] = dn
+            denom[0, 2 * j + 1] = dn
+            motif_indices.append(m_idx)
+            names.append(motif.name)
+            alt_names.append(motif.alt_name)
+
+        groups.append(
+            _CompiledWidthGroup(
+                width=w,
+                motif_indices=tuple(motif_indices),
+                names=tuple(names),
+                alt_names=tuple(alt_names),
+                w_mat=np.ascontiguousarray(w_mat, dtype=np.float64),
+                min_s=min_s,
+                denom=denom,
+            )
+        )
+    return CompiledMotifSet(pseudocount=float(pseudocount), groups=tuple(groups))
+
+
+def _get_or_compile_motifs(
+    motifs: Sequence[MotifPWM] | CompiledMotifSet, pseudocount: float
+) -> CompiledMotifSet:
+    if isinstance(motifs, CompiledMotifSet):
+        if motifs.pseudocount == float(pseudocount):
+            return motifs
+        raise ValueError(
+            f"CompiledMotifSet was compiled with pseudocount={motifs.pseudocount}, "
+            f"but scan_ism_with_motifs received pseudocount={pseudocount}."
+        )
+    if motifs and all(not m.matrix.flags.writeable for m in motifs):
+        cache_key = (
+            tuple((id(m.matrix), m.name, m.alt_name) for m in motifs),
+            float(pseudocount),
+        )
+        cached = _COMPILED_READONLY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        compiled = compile_motifs(motifs, pseudocount=pseudocount)
+        if len(_COMPILED_READONLY_CACHE) >= _COMPILED_CACHE_MAX:
+            _COMPILED_READONLY_CACHE.clear()
+        _COMPILED_READONLY_CACHE[cache_key] = compiled
+        return compiled
+    return compile_motifs(motifs, pseudocount=pseudocount)
 
 
 def _consensus_from_matrix(mat: np.ndarray) -> str:
@@ -132,9 +236,8 @@ def load_meme_motifs(path: Path | str) -> list[MotifPWM]:
     return parse_meme_text(Path(path).read_text(encoding="utf-8"))
 
 
-def load_jaspar_motifs(path: Path | str) -> list[MotifPWM]:
-    """Load PWMs from a JASPAR PFM format file (``>ID NAME`` + 4 A/C/G/T count rows)."""
-    text = Path(path).read_text(encoding="utf-8")
+def parse_jaspar_text(text: str) -> list[MotifPWM]:
+    """Parse JASPAR PFM format text (``>ID NAME`` + 4 A/C/G/T count rows) into ``MotifPWM``s."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     motifs: list[MotifPWM] = []
     i = 0
@@ -152,7 +255,9 @@ def load_jaspar_motifs(path: Path | str) -> list[MotifPWM]:
             ln = lines[i]
             base_char = ln[0].upper() if ln and ln[0].upper() in _BASES else None
             bracket_inner = ln[ln.find("[") + 1 : ln.rfind("]")] if "[" in ln and "]" in ln else ln
-            nums = [float(x) for x in re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", bracket_inner)]
+            nums = [
+                float(x) for x in re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", bracket_inner)
+            ]
             if nums:
                 ordered_rows.append(nums)
                 if base_char is not None:
@@ -175,13 +280,24 @@ def load_jaspar_motifs(path: Path | str) -> list[MotifPWM]:
     return motifs
 
 
+def load_jaspar_motifs(path: Path | str) -> list[MotifPWM]:
+    """Load PWMs from a JASPAR PFM format file (``>ID NAME`` + 4 A/C/G/T count rows)."""
+    return parse_jaspar_text(Path(path).read_text(encoding="utf-8"))
+
+
+@functools.lru_cache(maxsize=1)
+def _load_bundled_motifs_cached() -> tuple[MotifPWM, ...]:
+    resource = importlib_resources.files("helixa.resources").joinpath("core_promoter_motifs.meme")
+    motifs = parse_meme_text(resource.read_text(encoding="utf-8"))
+    for m in motifs:
+        m.matrix.setflags(write=False)
+    return tuple(motifs)
+
+
 def load_motifs(path: Path | str | None = None) -> list[MotifPWM]:
     """Load TF motifs from MEME/JASPAR file, or the bundled core human promoter panel if None."""
     if path is None:
-        resource = importlib_resources.files("helixa.resources").joinpath(
-            "core_promoter_motifs.meme"
-        )
-        return parse_meme_text(resource.read_text(encoding="utf-8"))
+        return list(_load_bundled_motifs_cached())
 
     fpath = Path(path)
     if not fpath.exists():
@@ -193,36 +309,37 @@ def load_motifs(path: Path | str | None = None) -> list[MotifPWM]:
     if "MEME version" in text or "letter-probability matrix" in text:
         return parse_meme_text(text)
     if text.lstrip().startswith(">"):
-        return load_jaspar_motifs(fpath)
+        return parse_jaspar_text(text)
     raise ValueError(f"Unrecognized motif format in {fpath}; expected MEME v4 or JASPAR PFM.")
 
 
-def _importance_from_deltas(seq: str, ism_deltas: np.ndarray) -> np.ndarray:
+def _importance_from_deltas(
+    seq: str, ism_deltas: np.ndarray, codes: np.ndarray | None = None
+) -> np.ndarray:
     arr = np.asarray(ism_deltas, dtype=np.float64)
+    seq_len = len(seq)
     if arr.ndim == 1:
-        if arr.shape[0] != len(seq):
-            raise ValueError(f"Importance length {arr.shape[0]} != sequence length {len(seq)}")
+        if arr.shape[0] != seq_len:
+            raise ValueError(f"Importance length {arr.shape[0]} != sequence length {seq_len}")
         return arr
-    if arr.ndim == 2 and arr.shape == (len(seq), 4):
-        codes = BASE_LUT[np.frombuffer(seq.encode("ascii", errors="replace"), dtype=np.uint8)]
-        imp = np.zeros(len(seq), dtype=np.float64)
-        for i in range(len(seq)):
-            c = int(codes[i])
-            if c < 4:
-                non_ref = np.delete(arr[i], c)
-                imp[i] = -float(non_ref.mean())
-            else:
-                imp[i] = -float(arr[i].mean())
-        return imp
+    if arr.ndim == 2 and arr.shape == (seq_len, 4):
+        if codes is None:
+            codes = np.frombuffer(
+                seq.encode("ascii", errors="replace").translate(_BASE_BYTES_TABLE),
+                dtype=np.uint8,
+            )
+        valid = codes < 4
+        ref_vals = np.where(valid, arr[np.arange(seq_len), np.minimum(codes, 3)], 0.0)
+        return -(arr.sum(axis=1) - ref_vals) / np.where(valid, 3.0, 4.0)
     raise ValueError(
-        f"Expected ism_deltas of shape ({len(seq)}, 4) or ({len(seq)},), got {arr.shape}"
+        f"Expected ism_deltas of shape ({seq_len}, 4) or ({seq_len},), got {arr.shape}"
     )
 
 
 def scan_ism_with_motifs(
     sequence: str,
     ism_deltas: np.ndarray,
-    motifs: Sequence[MotifPWM],
+    motifs: Sequence[MotifPWM] | CompiledMotifSet,
     pwm_rel_threshold: float = 0.75,
     min_abs_effect: float = 0.05,
     pseudocount: float = 0.01,
@@ -235,79 +352,110 @@ def scan_ism_with_motifs(
     """
     seq = validate_dna_sequence(sequence).upper()
     seq_len = len(seq)
-    importance = _importance_from_deltas(seq, ism_deltas)
-    codes = BASE_LUT[np.frombuffer(seq.encode("ascii", errors="replace"), dtype=np.uint8)]
-    imp_cumsum = np.concatenate([[0.0], np.cumsum(importance)])
-
-    raw_hits: list[dict[str, Any]] = []
-    for motif in motifs:
-        w = int(motif.matrix.shape[0])
-        if w > seq_len:
-            continue
-        ppm = motif.matrix + pseudocount
-        ppm = ppm / ppm.sum(axis=1, keepdims=True)
-        lo_fwd = np.log2(ppm / 0.25)
-        lo_rev = lo_fwd[::-1, ::-1].copy()
-
-        min_s = float(lo_fwd.min(axis=1).sum())
-        max_s = float(lo_fwd.max(axis=1).sum())
-        denom = max(max_s - min_s, 1e-8)
-
-        windows = sliding_window_view(codes, w)  # (seq_len - w + 1, w)
-        pos_idx = np.arange(w)
-        win_effects = (imp_cumsum[w:] - imp_cumsum[:-w]) / float(w)
-
-        motif_candidates: list[dict[str, Any]] = []
-        for strand, lo_mat in (("+", lo_fwd), ("-", lo_rev)):
-            lo_pad = np.concatenate([lo_mat, np.zeros((w, 1), dtype=np.float64)], axis=1)
-            scores = lo_pad[pos_idx[None, :], windows].sum(axis=1)
-            rel_scores = (scores - min_s) / denom
-            hits_idx = np.flatnonzero(
-                (rel_scores >= pwm_rel_threshold) & (np.abs(win_effects) >= min_abs_effect)
-            )
-            for st in hits_idx:
-                s_int = int(st)
-                e_int = s_int + w
-                eff = float(win_effects[s_int])
-                motif_candidates.append(
-                    {
-                        "motif": motif.name,
-                        "alt_name": motif.alt_name,
-                        "start": s_int,
-                        "end": e_int,
-                        "strand": strand,
-                        "matched_seq": seq[s_int:e_int],
-                        "pwm_score": float(scores[s_int]),
-                        "pwm_rel_score": float(rel_scores[s_int]),
-                        "ism_effect": eff,
-                        "role": "activator" if eff >= 0.0 else "repressor",
-                    }
-                )
-
-        # Deduplicate overlapping hits of the same motif by keeping highest |ism_effect| * rel_score
-        motif_candidates.sort(
-            key=lambda h: (
-                abs(float(h["ism_effect"])) * float(h["pwm_rel_score"]),
-                float(h["pwm_rel_score"]),
-            ),
-            reverse=True,
-        )
-        kept: list[dict[str, Any]] = []
-        for cand in motif_candidates:
-            cs, ce = int(cand["start"]), int(cand["end"])
-            overlaps = any(not (ce <= int(k["start"]) or cs >= int(k["end"])) for k in kept)
-            if not overlaps:
-                kept.append(cand)
-        raw_hits.extend(kept)
-
-    if not raw_hits:
+    codes = np.frombuffer(
+        seq.encode("ascii", errors="replace").translate(_BASE_BYTES_TABLE),
+        dtype=np.uint8,
+    )
+    importance = _importance_from_deltas(seq, ism_deltas, codes=codes)
+    compiled = _get_or_compile_motifs(motifs, pseudocount=pseudocount)
+    if not compiled.groups:
         return pd.DataFrame(columns=_HIT_COLUMNS)
 
-    df = pd.DataFrame(raw_hits, columns=_HIT_COLUMNS)
-    df = df.reindex(df["ism_effect"].abs().sort_values(ascending=False).index).reset_index(
-        drop=True
-    )
-    return df
+    imp_cumsum = np.empty(seq_len + 1, dtype=np.float64)
+    imp_cumsum[0] = 0.0
+    np.cumsum(importance, out=imp_cumsum[1:])
+
+    oh = np.zeros((seq_len, 4), dtype=np.float64)
+    valid_pos = codes < 4
+    oh[valid_pos, codes[valid_pos]] = 1.0
+
+    # Each surviving hit tuple:
+    # (-abs(eff), motif_idx, kept_order, name, alt_name, start, end, strand, pwm_score, rel, eff)
+    surviving: list[
+        tuple[float, int, int, str, str, int, int, str, float, float, float]
+    ] = []
+
+    for grp in compiled.groups:
+        w = grp.width
+        if w > seq_len:
+            continue
+        win_effects = (imp_cumsum[w:] - imp_cumsum[:-w]) / float(w)
+        active = np.flatnonzero(np.abs(win_effects) >= min_abs_effect)
+        if active.size == 0:
+            continue
+
+        active_eff = win_effects[active]
+        win_oh = sliding_window_view(oh, w, axis=0)[active].reshape(active.size, 4 * w)
+        scores = win_oh @ grp.w_mat
+        rel_scores = (scores - grp.min_s) / grp.denom
+        hit_rows, hit_cols = np.nonzero(rel_scores >= pwm_rel_threshold)
+        if hit_rows.size == 0:
+            continue
+
+        # Bucket candidate hits per local motif index
+        buckets: dict[int, list[tuple[float, float, int, int, float, float]]] = {}
+        active_list = active.tolist()
+        eff_list = active_eff.tolist()
+        for r_i, c_i in zip(hit_rows.tolist(), hit_cols.tolist(), strict=True):
+            j = c_i >> 1
+            strand_rank = c_i & 1
+            s_int = active_list[r_i]
+            eff = eff_list[r_i]
+            rel = float(rel_scores[r_i, c_i])
+            sc = float(scores[r_i, c_i])
+            cand = (-(abs(eff) * rel), -rel, strand_rank, s_int, sc, eff)
+            b_list = buckets.get(j)
+            if b_list is None:
+                buckets[j] = [cand]
+            else:
+                b_list.append(cand)
+
+        for j, cands in buckets.items():
+            cands.sort()
+            kept_starts: list[int] = []
+            m_idx = grp.motif_indices[j]
+            m_name = grp.names[j]
+            m_alt = grp.alt_names[j]
+            for _, neg_rel, strand_rank, s_int, sc, eff in cands:
+                if all(abs(s_int - ks) >= w for ks in kept_starts):
+                    kept_order = len(kept_starts)
+                    kept_starts.append(s_int)
+                    surviving.append(
+                        (
+                            -abs(eff),
+                            m_idx,
+                            kept_order,
+                            m_name,
+                            m_alt,
+                            s_int,
+                            s_int + w,
+                            "+" if strand_rank == 0 else "-",
+                            sc,
+                            -neg_rel,
+                            eff,
+                        )
+                    )
+
+    if not surviving:
+        return pd.DataFrame(columns=_HIT_COLUMNS)
+
+    surviving.sort(key=lambda h: (h[0], h[1], h[2]))
+    records: list[dict[str, Any]] = [
+        {
+            "motif": name,
+            "alt_name": alt_name,
+            "start": s_int,
+            "end": e_int,
+            "strand": strand,
+            "matched_seq": seq[s_int:e_int],
+            "pwm_score": sc,
+            "pwm_rel_score": rel,
+            "ism_effect": eff,
+            "role": "activator" if eff >= 0.0 else "repressor",
+        }
+        for _, _, _, name, alt_name, s_int, e_int, strand, sc, rel, eff in surviving
+    ]
+    return pd.DataFrame(records, columns=_HIT_COLUMNS)
 
 
 def fetch_jaspar_human_core(

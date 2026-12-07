@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 
 from helixa.config import FoldMetadata, HelixaArchConfig, HelixaEnsembleConfig
@@ -193,3 +194,232 @@ def test_mutagenesis_fasta_special_headers_and_plotting(tmp_path: Path) -> None:
         tmp_path / "validation_scatter.png",
     )
     assert scat_p.exists() and scat_p.stat().st_size > 1000
+
+
+def test_compiled_motif_scan_parity_tiebreaking_and_mutation_safety(tmp_path: Path) -> None:
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    from helixa.encoding import BASE_LUT
+    from helixa.motifs import MotifPWM, compile_motifs, parse_jaspar_text
+
+    # Palindromic motif (ACGT) produces exact ties between '+' and '-' strands at every match
+    pal = np.array(
+        [
+            [0.91, 0.03, 0.03, 0.03],
+            [0.03, 0.91, 0.03, 0.03],
+            [0.03, 0.03, 0.91, 0.03],
+            [0.03, 0.03, 0.03, 0.91],
+        ],
+        dtype=np.float64,
+    )
+    motifs = [
+        MotifPWM(name="M_PAL_1", alt_name="PAL1", matrix=pal.copy(), consensus="ACGT"),
+        MotifPWM(name="M_PAL_2", alt_name="PAL2", matrix=pal.copy(), consensus="ACGT"),
+        *load_motifs(None),
+    ]
+
+    # Sequence with repeated palindromes, N bases, and uniform importance window to force ties
+    seq = "NNNNACGTACACGTACGTNNNNTATAAAAGNNNN" + reverse_complement("GGGGCGGGGC") + "NNNN"
+    rng = np.random.default_rng(7)
+    deltas = rng.normal(0.0, 0.01, size=(len(seq), 4))
+    deltas[4:18, :] = -0.40  # uniform strong activating block across overlapping ACGTs
+    deltas[22:30, :] = -0.60  # TATA
+    deltas[34:44, :] = +0.50  # SP1 RC
+    for i, ch in enumerate(seq):
+        if ch in "ACGT":
+            deltas[i, "ACGT".index(ch)] = 0.0
+
+    # Reference pure-Python per-motif scanner (matches original algorithm exactly)
+    def _ref_scan(
+        s: str, ism_d: np.ndarray, mlist: list[MotifPWM], thr: float, min_eff: float, pc: float
+    ) -> pd.DataFrame:
+        codes = BASE_LUT[np.frombuffer(s.encode("ascii"), dtype=np.uint8)]
+        imp = np.array(
+            [
+                -float(np.delete(ism_d[i], int(codes[i])).mean())
+                if int(codes[i]) < 4
+                else -float(ism_d[i].mean())
+                for i in range(len(s))
+            ],
+            dtype=np.float64,
+        )
+        cs = np.concatenate([[0.0], np.cumsum(imp)])
+        raw_hits = []
+        for m_idx, m in enumerate(mlist):
+            w = m.matrix.shape[0]
+            if w > len(s):
+                continue
+            ppm = (m.matrix + pc) / (m.matrix + pc).sum(axis=1, keepdims=True)
+            lo_f = np.log2(ppm / 0.25)
+            lo_r = lo_f[::-1, ::-1].copy()
+            min_s, max_s = float(lo_f.min(axis=1).sum()), float(lo_f.max(axis=1).sum())
+            denom = max(max_s - min_s, 1e-8)
+            wins = sliding_window_view(codes, w)
+            pidx = np.arange(w)
+            weff = (cs[w:] - cs[:-w]) / float(w)
+            cands = []
+            for strand, lo in (("+", lo_f), ("-", lo_r)):
+                lo_pad = np.concatenate([lo, np.zeros((w, 1))], axis=1)
+                sc = lo_pad[pidx[None, :], wins].sum(axis=1)
+                rel = (sc - min_s) / denom
+                for st in np.flatnonzero((rel >= thr) & (np.abs(weff) >= min_eff)):
+                    si = int(st)
+                    cands.append(
+                        (
+                            m_idx,
+                            m.name,
+                            m.alt_name,
+                            si,
+                            si + w,
+                            strand,
+                            s[si : si + w],
+                            float(sc[si]),
+                            float(rel[si]),
+                            float(weff[si]),
+                            "activator" if float(weff[si]) >= 0.0 else "repressor",
+                        )
+                    )
+            cands.sort(key=lambda h: (abs(h[9]) * h[8], h[8]), reverse=True)
+            kept = []
+            for c in cands:
+                if not any(abs(c[3] - k[3]) < w for k in kept):
+                    kept.append(c)
+            raw_hits.extend(kept)
+        raw_hits.sort(key=lambda h: (-abs(h[9]), h[0]))
+        cols = [
+            "motif",
+            "alt_name",
+            "start",
+            "end",
+            "strand",
+            "matched_seq",
+            "pwm_score",
+            "pwm_rel_score",
+            "ism_effect",
+            "role",
+        ]
+        return pd.DataFrame([h[1:] for h in raw_hits], columns=cols)
+
+    ref_df = _ref_scan(seq, deltas, motifs, thr=0.75, min_eff=0.05, pc=0.01)
+    compiled = compile_motifs(motifs, pseudocount=0.01)
+    got_seq = scan_ism_with_motifs(seq, deltas, motifs, pwm_rel_threshold=0.75, min_abs_effect=0.05)
+    got_cmp = scan_ism_with_motifs(
+        seq, deltas, compiled, pwm_rel_threshold=0.75, min_abs_effect=0.05
+    )
+
+    assert len(got_seq) == len(ref_df) > 0
+    for col in ("motif", "alt_name", "start", "end", "strand", "matched_seq", "role"):
+        assert got_seq[col].tolist() == ref_df[col].tolist()
+        assert got_cmp[col].tolist() == ref_df[col].tolist()
+    for col in ("pwm_score", "pwm_rel_score", "ism_effect"):
+        assert np.allclose(got_seq[col].to_numpy(), ref_df[col].to_numpy(), atol=1e-13)
+        assert np.allclose(got_cmp[col].to_numpy(), ref_df[col].to_numpy(), atol=1e-13)
+
+    # All-below-threshold active-window skip returns empty DataFrame with exact columns
+    empty_hits = scan_ism_with_motifs(seq, deltas, compiled, min_abs_effect=99.0)
+    assert empty_hits.empty and list(empty_hits.columns) == list(ref_df.columns)
+
+    # Mutating a caller-owned MotifPWM matrix must NEVER serve stale compiled scores
+    mut_mat = np.array([[0.97, 0.01, 0.01, 0.01]] * 4, dtype=np.float64)  # AAAA
+    mut_m = MotifPWM(name="MUT", alt_name="MUT", matrix=mut_mat, consensus="AAAA")
+    test_s = "AAAACCCC"
+    test_imp = np.full(8, 0.5, dtype=np.float64)
+    h_before = scan_ism_with_motifs(test_s, test_imp, [mut_m], pwm_rel_threshold=0.9)
+    assert h_before["matched_seq"].tolist() == ["AAAA"]
+    mut_mat[:] = np.array([[0.01, 0.97, 0.01, 0.01]] * 4, dtype=np.float64)  # mutate to CCCC
+    h_after = scan_ism_with_motifs(test_s, test_imp, [mut_m], pwm_rel_threshold=0.9)
+    assert h_after["matched_seq"].tolist() == ["CCCC"]
+
+    # Bundled motifs cached & read-only, plus .txt JASPAR via parse_jaspar_text
+    b1 = load_motifs(None)
+    b2 = load_motifs(None)
+    assert b1[0].matrix is b2[0].matrix
+    assert not b1[0].matrix.flags.writeable
+    txt_jaspar = tmp_path / "m.txt"
+    txt_text = ">MA0001.1 TEST\nA [ 9 1 1 1 ]\nC [ 1 9 1 1 ]\nG [ 1 1 9 1 ]\nT [ 1 1 1 9 ]\n"
+    txt_jaspar.write_text(txt_text, encoding="utf-8")
+    assert (
+        load_motifs(txt_jaspar)[0].consensus == parse_jaspar_text(txt_text)[0].consensus == "ACGT"
+    )
+
+
+def test_vectorized_ism_and_superbatch_fasta_parity(tmp_path: Path) -> None:
+    ens = _make_mini_ensemble()
+    # Edge cases in compute_ism: N base + sequence exceeding model_seq_len=600? Use tiny seq_len=128
+    arch_small = HelixaArchConfig(
+        seq_len=128,
+        stem_branch_channels=8,
+        stage1_channels=16,
+        stage2_channels=16,
+        stage3_channels=16,
+        stage1_blocks=1,
+        stage2_blocks=1,
+        stage3_blocks=1,
+        readout_queries=2,
+        readout_cross_dim=16,
+        readout_out_per_query=8,
+        head_hidden=16,
+        ffn_hidden=32,
+    )
+    torch.manual_seed(99)
+    net_s = HelixaNet(arch_small).eval()
+    meta_s = FoldMetadata(
+        fold=0, filename="f0.safetensors", y_mean=1.0, y_std=1.0, cal_a=1.0, cal_b=0.0
+    )
+    ens_s = HelixaEnsemble(
+        models=[HelixaModel(net=net_s, metadata=meta_s, device=torch.device("cpu"))],
+        config=HelixaEnsembleConfig(
+            cell_type="K562", n_params=count_parameters(net_s), arch=arch_small, folds=[meta_s]
+        ),
+    )
+    long_seq = "ACGTNACGT" + "TGCA" * 35  # 149 bp > 128 - 7 = 121 active bases
+    res_long = compute_ism(ens_s, long_seq, batch_size=32, scan_motifs=False)
+    assert res_long.delta_matrix.shape == (len(long_seq), 4)
+    # Inactive positions beyond model_seq_len - a5_len must remain 0
+    assert np.all(res_long.delta_matrix[121:] == 0.0)
+    # Position 4 ('N') has all 4 bases mutated -> importance is -mean of all 4 deltas
+    assert np.isclose(res_long.importance[4], -res_long.delta_matrix[4].mean(), atol=1e-12)
+
+    # Super-batched run_mutagenesis_fasta across 8 multi-length sequences
+    fa = tmp_path / "multi.fa"
+    recs = [
+        (f"prom_{i}", ("ACGT" * (6 + (i % 4))) + "TATAAAAG" + ("GCGC" * 4))
+        for i in range(8)
+    ]
+    write_fasta(recs, fa)
+
+    call_count = 0
+    orig_predict_codes = ens.predict_codes
+
+    def _spy(codes: np.ndarray, **kwargs: object) -> object:
+        nonlocal call_count
+        call_count += 1
+        return orig_predict_codes(codes, **kwargs)  # type: ignore[call-overload]
+
+    ens.predict_codes = _spy  # type: ignore[method-assign]
+    out_dir = tmp_path / "ism_super"
+    results = run_mutagenesis_fasta(
+        ens, fa, out_dir, batch_size=16, min_abs_effect=0.0, pwm_rel_threshold=0.70
+    )
+    ens.predict_codes = orig_predict_codes  # type: ignore[method-assign]
+
+    # Super-batching must combine sequences into fewer predict_codes calls than len(recs)
+    assert call_count < len(recs)
+    assert len(results) == len(recs)
+
+    for (hdr, seq), res in zip(recs, results, strict=True):
+        ref = compute_ism(
+            ens,
+            seq,
+            header=hdr,
+            safe_id=res.safe_id,
+            batch_size=16,
+            min_abs_effect=0.0,
+            pwm_rel_threshold=0.70,
+        )
+        assert np.isclose(res.ref_activity, ref.ref_activity, atol=1e-5)
+        assert np.allclose(res.delta_matrix, ref.delta_matrix, atol=1e-5)
+        assert np.allclose(res.importance, ref.importance, atol=1e-5)
+        reloaded = load_ism_dir(out_dir / res.safe_id)
+        assert np.array_equal(reloaded.delta_matrix, res.delta_matrix)
+        assert np.array_equal(reloaded.importance, res.importance)
