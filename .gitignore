@@ -1,0 +1,34 @@
+# Python & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environments
+.pixi/
+.venv/
+venv/
+
+# Large local model release & run artifacts (published separately to Hugging Face Hub)
+hf_release/
+*.pt
+*.pth
+*.parm
+*.safetensors
+*.npz
+*.hdf5
+*.h5
+
+# OS & editor files
+.DS_Store
+*.swp
+.idea/
+.vscode/
