@@ -1228,6 +1228,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     train_grp.add_argument("--final-bn-batches", type=int, default=64)
     train_grp.add_argument("--num-workers", type=int, default=4)
     train_grp.add_argument("--seed", type=int, default=42)
+    train_grp.add_argument("--log-interval-sec", type=float, default=30.0)
     train_grp.add_argument("--seq-len", type=int, default=600)
     train_grp.add_argument("--cell-type", type=str, default="K562")
     train_grp.add_argument("--device", type=str, default="auto")
@@ -1338,6 +1339,7 @@ def run_benchmark(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         num_workers=args.num_workers,
         seed=args.seed,
         cell_type=args.cell_type,
+        log_interval_sec=args.log_interval_sec,
     )
 
     dev, use_amp, amp_dtype = resolve_device_and_amp(args.device)
