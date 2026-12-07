@@ -81,53 +81,82 @@ def plot_ism(
     ax0.axhline(0.0, color=NAVY, linewidth=0.8, alpha=0.7)
 
     max_abs_imp = max(float(np.max(np.abs(imp))) if seq_len > 0 else 0.1, 1e-3)
-    ax0.set_ylim(-max_abs_imp * 1.25, max_abs_imp * 1.45)
+    ax0.set_ylim(-max_abs_imp * 1.28, max_abs_imp * 1.55)
 
     if top_k_motifs > 0 and not res.motif_hits.empty:
         top_hits = res.motif_hits.head(top_k_motifs)
-        label_tiers = [1.14, 1.28, 1.02]
-        for idx, (_, hit) in enumerate(top_hits.iterrows()):
+        pos_tiers = [1.12, 1.29, 1.45]
+        neg_tiers = [-1.08, -1.22]
+        placed_pos: list[tuple[float, float, int]] = []
+        placed_neg: list[tuple[float, float, int]] = []
+        min_dx = max(seq_len * 0.10, 8.0)
+
+        for _, hit in top_hits.iterrows():
             st = int(hit["start"])
             en = int(hit["end"])
             eff = float(hit["ism_effect"])
             strand = str(hit["strand"])
             label_name = str(hit["alt_name"])
             span_color = TEAL_BRIGHT if eff >= 0.0 else CORAL
-            ax0.axvspan(st - 0.5, en - 0.5, color=span_color, alpha=0.16, zorder=0)
-            y_pos = (
-                max_abs_imp * label_tiers[idx % len(label_tiers)]
-                if eff >= 0.0
-                else -max_abs_imp * (1.06 + 0.10 * (idx % 2))
-            )
+            ax0.axvspan(st - 0.5, en - 0.5, color=span_color, alpha=0.14, zorder=0)
+            cx = 0.5 * (st + en - 1)
+
+            if eff >= 0.0:
+                chosen_tier = 0
+                for t_idx in range(len(pos_tiers)):
+                    if all(abs(cx - px) > min_dx or pt != t_idx for px, _, pt in placed_pos):
+                        chosen_tier = t_idx
+                        break
+                else:
+                    chosen_tier = len(placed_pos) % len(pos_tiers)
+                placed_pos.append((cx, cx, chosen_tier))
+                y_pos = max_abs_imp * pos_tiers[chosen_tier]
+            else:
+                chosen_tier = 0
+                for t_idx in range(len(neg_tiers)):
+                    if all(abs(cx - px) > min_dx or pt != t_idx for px, _, pt in placed_neg):
+                        chosen_tier = t_idx
+                        break
+                else:
+                    chosen_tier = len(placed_neg) % len(neg_tiers)
+                placed_neg.append((cx, cx, chosen_tier))
+                y_pos = max_abs_imp * neg_tiers[chosen_tier]
+
             ax0.text(
-                0.5 * (st + en - 1),
+                cx,
                 y_pos,
                 f"{label_name} ({strand})",
                 ha="center",
                 va="center",
-                fontsize=8.0,
+                fontsize=7.8,
                 fontweight="bold",
                 color=NAVY,
                 bbox={
                     "boxstyle": "round,pad=0.18",
                     "facecolor": "white",
                     "edgecolor": span_color,
-                    "alpha": 0.9,
+                    "alpha": 0.92,
                 },
             )
 
     ax0.set_ylabel("Importance\n(-mean Δ activity)", fontsize=9.5, color=NAVY, fontweight="bold")
-    title_hdr = res.header if len(res.header) <= 84 else res.header[:81] + "..."
+    title_hdr = res.header if len(res.header) <= 72 else res.header[:69] + "..."
     ax0.set_title(
         f"{title_hdr}   |   WT pred = {res.ref_activity:.3f} (L = {seq_len} bp)",
         fontsize=11.0,
         color=NAVY,
         fontweight="bold",
         loc="left",
-        pad=10,
+        pad=14,
         parse_math=False,
     )
-    ax0.legend(loc="upper right", frameon=False, fontsize=8.5, ncol=2)
+    ax0.legend(
+        loc="lower right",
+        bbox_to_anchor=(1.0, 1.02),
+        frameon=False,
+        fontsize=8.5,
+        ncol=2,
+    )
     ax0.grid(axis="y", color=SLATE_GRID, linestyle="--", linewidth=0.6, alpha=0.7)
     ax0.spines["top"].set_visible(False)
     ax0.spines["right"].set_visible(False)

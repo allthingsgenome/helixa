@@ -603,7 +603,7 @@ class HelixaEnsemble:
             [m.predict_codes(codes, batch_size=batch_size, return_raw=False) for m in self.models],
             axis=0,
         )
-        mean_preds = fold_preds.mean(axis=0)
+        mean_preds: np.ndarray = np.asarray(fold_preds.mean(axis=0), dtype=np.float64)
         if return_fold_preds:
             return mean_preds, fold_preds
         return mean_preds
