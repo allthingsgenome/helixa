@@ -68,7 +68,7 @@ helixa = "helixa.cli:app"
 where = ["src"]
 
 [tool.setuptools.package-data]
-helixa = ["data/*.meme"]
+"helixa.resources" = ["*.meme"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
