@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from huggingface_hub import snapshot_download
-
 DEFAULT_GITHUB_REPO: str = "allthingsgenome/helixa"
 
 MODEL_REGISTRY: dict[str, dict[str, str]] = {
@@ -48,6 +46,8 @@ def resolve_model_source(
             f"Pass a local directory, a Hugging Face repo ID ('org/repo'), "
             f"or a built-in alias ({available})."
         )
+
+    from huggingface_hub import snapshot_download
 
     downloaded = snapshot_download(
         repo_id=repo_id,

@@ -209,3 +209,123 @@ def test_load_parm_hdf5_onehot_and_string_schemas(tmp_path: Path) -> None:
     b2 = load_parm_hdf5([h5_str])
     assert len(b2.targets) == 2
     assert np.allclose(b2.targets, [0.5, 2.5])
+
+
+def test_constants_module_is_torch_free() -> None:
+    import subprocess
+    import sys
+
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    # Load _constants.py and config.py directly to verify neither depends on torch
+    code = (
+        "import importlib.util, sys, types; "
+        f"pkg = types.ModuleType('helixa'); pkg.__path__ = [{src_dir + '/helixa'!r}]; "
+        "sys.modules['helixa'] = pkg; "
+        "from helixa._constants import ADAPTOR_5P, ADAPTOR_3P, SEQ_LEN; "
+        "import helixa.config; "
+        "assert ADAPTOR_5P == 'CAGTGAT' and ADAPTOR_3P == 'CACGACG' and SEQ_LEN == 600; "
+        "assert 'torch' not in sys.modules"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        env={"PYTHONPATH": src_dir, "PATH": ""},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+def test_reverse_complement_fast_path_edge_cases() -> None:
+    from helixa.encoding import reverse_complement
+
+    cases = [
+        "",
+        "ACGTacgt",
+        "NRYWSMKBDHV",
+        "ACGT 123\t\n",
+        "ACGTé\u00a0Ω",
+    ]
+    comp = {"A": "T", "C": "G", "G": "C", "T": "A", "a": "t", "c": "g", "g": "c", "t": "a"}
+    for seq in cases:
+        expected = "".join(comp.get(ch, "N") for ch in reversed(seq))
+        assert reverse_complement(seq) == expected
+
+
+def test_encoding_edge_cases_non_ascii_whitespace_and_short_max_len() -> None:
+    from helixa.encoding import (
+        BASE_LUT,
+        encode_seq_to_uint8,
+        encode_validated_seqs_centered,
+    )
+
+    def _ref_wrap(s: str, a5: str, a3: str, max_len: int) -> np.ndarray:
+        cleaned = validate_dna_sequence(s)
+        full = f"{a5}{cleaned}{a3}"[:max_len]
+        return BASE_LUT[np.frombuffer(full.encode("ascii", errors="replace"), dtype=np.uint8)]
+
+    # Single sequence + short max_len (< len(adaptor_5p))
+    for s in ("acgtNRY", "  AC\tGT\n", "ACGTé", "A" * 700):
+        c_raw = encode_seq_to_uint8(s)
+        assert c_raw.flags.writeable
+        assert c_raw.dtype == np.uint8
+        for mlen in (4, 7, 10, 600):
+            got = encode_wrapped_seq_to_uint8(s, max_len=mlen)
+            exp = _ref_wrap(s, ADAPTOR_5P, ADAPTOR_3P, mlen)
+            assert got.flags.writeable
+            assert np.array_equal(got, exp)
+
+    # Empty batch
+    empty = pad_codes_centered([], seq_len=64)
+    assert empty.shape == (0, 64) and empty.dtype == np.uint8
+
+    # Equal-length ASCII fast path (including short seq_len < adaptor_5p)
+    eq_seqs = ["ACGT" * 20, "tgca" * 20, "NRYA" * 20]
+    for slen in (4, 10, 64, 600):
+        got_eq = pad_codes_centered(eq_seqs, seq_len=slen)
+        got_val = encode_validated_seqs_centered(eq_seqs, seq_len=slen)
+        assert np.array_equal(got_eq, got_val)
+        for i, s in enumerate(eq_seqs):
+            exp = _ref_wrap(s, ADAPTOR_5P, ADAPTOR_3P, slen)
+            st = (slen - len(exp)) // 2
+            row = np.full(slen, 4, dtype=np.uint8)
+            row[st : st + len(exp)] = exp
+            assert np.array_equal(got_eq[i], row)
+
+    # Equal-length with whitespace or non-ASCII must fall back cleanly
+    tricky = ["AC GT", "AC\u00a0T", "ACGTé"]
+    got_tricky = pad_codes_centered(tricky, seq_len=32)
+    for i, s in enumerate(tricky):
+        exp = _ref_wrap(s, ADAPTOR_5P, ADAPTOR_3P, 32)
+        st = (32 - len(exp)) // 2
+        row = np.full(32, 4, dtype=np.uint8)
+        row[st : st + len(exp)] = exp
+        assert np.array_equal(got_tricky[i], row)
+
+
+def test_codes_to_onehot_standard_and_custom_tables() -> None:
+    from helixa.encoding import get_onehot_table
+
+    rng = np.random.default_rng(123)
+    codes_u8 = torch.from_numpy(rng.integers(0, 5, size=(16, 64), dtype=np.uint8))
+    codes_i64 = codes_u8.long()
+    ref = ONEHOT_TABLE_CPU[codes_i64].permute(0, 2, 1).contiguous()
+
+    std_tbl = get_onehot_table(torch.device("cpu"))
+    assert torch.equal(codes_to_onehot(codes_u8, ONEHOT_TABLE_CPU), ref)
+    assert torch.equal(codes_to_onehot(codes_u8, std_tbl), ref)
+    assert torch.equal(codes_to_onehot(codes_i64, std_tbl), ref)
+    assert torch.equal(codes_to_onehot(codes_u8, ONEHOT_TABLE_CPU.clone()), ref)
+
+    # Custom non-standard table must fall back to gather+permute
+    custom = torch.arange(20, dtype=torch.float32).reshape(5, 4)
+    ref_custom = custom[codes_i64].permute(0, 2, 1).contiguous()
+    assert torch.equal(codes_to_onehot(codes_u8, custom), ref_custom)
+
+
+def test_write_fasta_large_plain_and_gz_roundtrip(tmp_path: Path) -> None:
+    records = [(f"seq_{i}", "ACGT" * 50) for i in range(800)]
+    for name, lw in (("out.fa", 80), ("out.fa.gz", 80), ("nowrap.fa", 0)):
+        p = tmp_path / name
+        write_fasta(records, p, line_width=lw)
+        assert read_fasta(p) == records

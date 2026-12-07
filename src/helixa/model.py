@@ -12,7 +12,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file, save
 
 from helixa.config import FoldMetadata, HelixaArchConfig, HelixaEnsembleConfig
 from helixa.encoding import (
@@ -547,11 +547,8 @@ class HelixaModel:
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
     with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 class HelixaEnsemble:
@@ -662,8 +659,9 @@ class HelixaEnsemble:
                 "cal_b": repr(model.metadata.cal_b),
                 "n_params": str(count_parameters(model.net)),
             }
-            save_file(tensors, str(fpath), metadata=st_meta)
-            digest = _sha256_file(fpath)
+            raw_bytes = save(tensors, metadata=st_meta)
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            fpath.write_bytes(raw_bytes)
             checksum_lines.append(f"{digest}  {fname}")
             updated_folds.append(
                 model.metadata.model_copy(update={"filename": fname, "sha256": digest})

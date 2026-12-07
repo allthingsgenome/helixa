@@ -7,19 +7,16 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import save
 
+from helixa._constants import ADAPTOR_3P, ADAPTOR_5P
 from helixa.config import FoldMetadata, HelixaArchConfig, HelixaEnsembleConfig
-from helixa.encoding import ADAPTOR_3P, ADAPTOR_5P
 from helixa.model import HelixaNet, count_parameters
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
     with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def render_default_model_card(cfg: HelixaEnsembleConfig) -> str:
@@ -92,6 +89,7 @@ def export_checkpoints_to_hf_bundle(
 
     arch_cfg: HelixaArchConfig | None = None
     n_params: int | None = None
+    net: HelixaNet | None = None
     folds_meta: list[FoldMetadata] = []
     checksum_lines: list[str] = []
 
@@ -101,15 +99,16 @@ def export_checkpoints_to_hf_bundle(
         this_arch = HelixaArchConfig(**ckpt.get("arch_cfg", {}))
         if arch_cfg is None:
             arch_cfg = this_arch
+            net = HelixaNet(arch_cfg)
+            n_params = count_parameters(net)
         elif this_arch != arch_cfg:
             raise ValueError(
                 f"Architecture mismatch across checkpoints: {p} differs from {ckpt_paths[0]}"
             )
 
         # Validate state_dict cleanly loads into HelixaNet with strict=True
-        net = HelixaNet(this_arch)
+        assert net is not None and n_params is not None
         net.load_state_dict(ckpt["state_dict"], strict=True)
-        n_params = count_parameters(net)
 
         fold_id = int(ckpt.get("fold", idx))
         fname = f"fold{fold_id}.safetensors"
@@ -120,7 +119,7 @@ def export_checkpoints_to_hf_bundle(
         cal_a = float(ckpt.get("cal_a", 1.0))
         cal_b = float(ckpt.get("cal_b", 0.0))
 
-        tensors = {k: v.detach().cpu().contiguous() for k, v in net.state_dict().items()}
+        tensors = {k: v.detach().contiguous() for k, v in net.state_dict().items()}
         st_meta = {
             "model_type": "helixa",
             "cell_type": cell_type,
@@ -131,8 +130,9 @@ def export_checkpoints_to_hf_bundle(
             "cal_b": repr(cal_b),
             "n_params": str(n_params),
         }
-        save_file(tensors, str(fpath), metadata=st_meta)
-        digest = _sha256_file(fpath)
+        raw_bytes = save(tensors, metadata=st_meta)
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        fpath.write_bytes(raw_bytes)
         checksum_lines.append(f"{digest}  {fname}")
 
         raw_val = ckpt.get("val_metrics", {})

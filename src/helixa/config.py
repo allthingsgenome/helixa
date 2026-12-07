@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from helixa.encoding import ADAPTOR_3P, ADAPTOR_5P, SEQ_LEN
+from helixa._constants import ADAPTOR_3P, ADAPTOR_5P, SEQ_LEN
 
 
 class HelixaArchConfig(BaseModel):

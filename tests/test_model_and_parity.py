@@ -205,3 +205,73 @@ def test_export_real_checkpoints_bit_for_bit_parity(tmp_path: Path) -> None:
     assert np.allclose(got_ens, ref_ens, atol=1e-5), (
         f"Ensemble max diff={np.max(np.abs(got_ens - ref_ens))}"
     )
+
+
+def test_hub_lazy_import_and_export_single_pass_sha256(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    # helixa.hub must not eagerly import huggingface_hub when resolving local paths
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    code = (
+        "import sys; from pathlib import Path; "
+        "from helixa.hub import list_registered_models, resolve_model_source; "
+        "assert len(list_registered_models()) >= 1; "
+        f"assert resolve_model_source(Path({str(tmp_path)!r})) == Path({str(tmp_path)!r}); "
+        "assert 'huggingface_hub' not in sys.modules"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        env={"PYTHONPATH": src_dir, "PATH": ""},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+    # Multi-fold export_checkpoints_to_hf_bundle produces exact SHA-256 digests and parity
+    arch = HelixaArchConfig(
+        seq_len=128,
+        stem_branch_channels=8,
+        stage1_channels=16,
+        stage2_channels=16,
+        stage3_channels=16,
+        stage1_blocks=1,
+        stage2_blocks=1,
+        stage3_blocks=1,
+        readout_queries=2,
+        readout_cross_dim=16,
+        readout_out_per_query=8,
+        head_hidden=16,
+        ffn_hidden=32,
+    )
+    ckpts: list[Path] = []
+    for fold in range(2):
+        torch.manual_seed(50 + fold)
+        net = HelixaNet(arch).eval()
+        p = tmp_path / f"fold{fold}.pt"
+        torch.save(
+            {
+                "fold": fold,
+                "arch_cfg": arch.model_dump(),
+                "state_dict": net.state_dict(),
+                "y_mean": 1.0 + fold,
+                "y_std": 0.5,
+                "cal_a": 1.0,
+                "cal_b": 0.0,
+                "best_epoch": 3,
+                "val_metrics": {"pearson_r": 0.8},
+            },
+            p,
+        )
+        ckpts.append(p)
+
+    out_dir = tmp_path / "exported"
+    export_checkpoints_to_hf_bundle(ckpts, out_dir, cell_type="K562")
+    cfg = HelixaEnsembleConfig.model_validate_json(
+        (out_dir / "config.json").read_text(encoding="utf-8")
+    )
+    assert len(cfg.folds) == 2
+    for fm in cfg.folds:
+        fpath = out_dir / fm.filename
+        assert fm.sha256 == hashlib.sha256(fpath.read_bytes()).hexdigest()
