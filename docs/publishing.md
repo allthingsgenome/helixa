@@ -54,7 +54,7 @@ git push origin v0.1.0
 Create the per-cell-type model repository and upload the staged bundle:
 
 ```bash
-hf repo create allthingsgenome/helixa-k562 --type model
+hf repos create allthingsgenome/helixa-k562 --type model --public
 hf upload allthingsgenome/helixa-k562 hf_release/helixa-k562 . \
   --commit-message "Release helixa-k562 v0.1.0 (5-fold safetensors ensemble)"
 ```
