@@ -13,7 +13,7 @@
   <a href="https://huggingface.co/allthingsgenome/helixa-k562"><img src="https://img.shields.io/badge/Hugging%20Face-helixa--k562-14B8A6.svg" alt="Hugging Face Model" /></a>
 </p>
 
-Helixa is an open-source PyTorch package, CLI, and `safetensors` model family for quantitative human promoter activity modeling. Built on the fragment-native `HelixaNet` architecture (**517,143 parameters per fold** — 30% smaller than [PARM](https://github.com/vansteensellab/PARM)), Helixa delivers zero-shot promoter activity prediction, variant effect scoring (SNVs & indels from TSV or VCF), batched *in-silico* mutagenesis (ISM) with a zero-dependency pure-NumPy TF motif scanner, publication-ready plotting, and multi-format custom training (`TSV`/`CSV`, `BED`+`FASTA`, pre-encoded CSR `.npy`, and PARM `.hdf5`).
+Helixa is an open-source PyTorch package, CLI, and `safetensors` model family for quantitative human promoter activity prediction, variant effect scoring, and nucleotide-resolution regulatory grammar discovery. Powered by **`HelixaNet`** — a compact **517,143-parameter** fragment-native hybrid CNN–Transformer — Helixa scores variable-length promoter sequences without requiring TSS-centered alignment, maps activating and repressive transcription factor (TF) motifs via batched *in-silico* mutagenesis (ISM), and trains custom models across cell types and MPRA formats.
 
 ---
 
@@ -21,26 +21,45 @@ Helixa is an open-source PyTorch package, CLI, and `safetensors` model family fo
 
 | Section | Contents |
 | --- | --- |
-| [**Overview**](#overview) | Key capabilities, PARM parity, and `safetensors` / Hugging Face release design |
+| [**Overview**](#overview) | What Helixa does, core capabilities, and how the `HelixaNet` architecture works |
 | [**Verified Benchmarks**](#verified-benchmarks) | Head-to-head K562 evaluation against PARM across 4 GSE301246 validation suites |
 | [**Installation**](#installation) | Recommended `pixi` workflow and standard `pip` installation |
 | [**Quick Start**](#quick-start) | Python API and CLI examples for `predict`, `score-variants`, `mutagenesis`, `plot`, and `train` |
-| [**Architecture**](#architecture) | Summary of `HelixaNet` (dinucleotide epistasis stem, dilated ResNeXt-SE, RelPos Transformer) |
 | [**Documentation**](#documentation) | [CLI Reference](docs/cli.md) · [Python API](docs/python-api.md) · [Architecture](docs/architecture.md) · [Training](docs/training.md) · [Benchmarks](docs/benchmarks.md) · [Publishing](docs/publishing.md) |
-| [**Citation & License**](#citation--license) | Citing Helixa and PARM, MIT License |
+| [**Citation & License**](#citation--license) | Citing Helixa and MIT License |
 
 ---
 
 ## Overview
 
-- **Higher accuracy with 30% fewer parameters:** Each `HelixaNet` fold uses **517,143 parameters** (vs. 742,251 in PARM) while improving held-out K562 fragment Pearson *r* by **+0.03668** (`0.87225` vs. `0.83557`, clustered bootstrap *p* = 0.0), promoter-level *r* to **0.94588**, and synthetic promoter Spearman *ρ* up to **0.87061**.
-- **Modern ML model distribution:** Weights ship as verified `safetensors` shards on Hugging Face Hub (`allthingsgenome/helixa-k562`) with SHA-256 checksums, explicit per-fold calibration metadata in `config.json`, and zero-config loading via `HelixaEnsemble.from_pretrained("k562")`.
-- **Full PARM-parity toolkit + modern extras:**
-  - **Zero-shot prediction** (`helixa predict`) and test-fold evaluation (`--predict-test-fold` / `helixa evaluate`).
-  - **Zero-shot variant effect scoring** (`helixa score-variants`) for SNVs and indels from TSV/CSV or VCF + reference FASTA.
-  - **Batched *in-silico* mutagenesis & TF motif scanning** (`helixa mutagenesis`) powered by a pure-NumPy vectorized PWM scanner supporting any MEME or JASPAR motif file plus a bundled curated human core promoter TF panel (zero external binaries like MOODS required).
-  - **Publication-ready visualization** (`helixa plot`) rendering 3-panel ISM importance, base-contribution, motif-span, and mutation-heatmap figures in PDF, PNG, or SVG.
-  - **Multi-format reproducible training** (`helixa train`) for new cell types or stimulus conditions across TSV/CSV, BED+FASTA, CSR `.npy`, and PARM `.hdf5`, with automatic GPU AMP (`bf16` / `fp16` + `GradScaler` / CPU `fp32`), EMA + BatchNorm resync, post-training affine calibration, and diagnostic plots.
+Quantitative promoter assays (such as promoter MPRAs) measure unaligned DNA fragments spanning widely varying lengths, where transcriptional output depends on both individual transcription factor binding motifs and their strand orientation, spacing, and adjacent dinucleotide interactions. **Helixa** provides an end-to-end modeling and interpretation toolkit designed directly for this setting.
+
+### What Helixa Can Do
+
+- **Zero-shot promoter activity prediction (`helixa predict`):** Score arbitrary variable-length DNA strings or FASTA files in `Log2RPM` activity units with calibrated 5-fold ensemble predictions and cross-fold uncertainty (`--include-std`).
+- **Zero-shot variant effect scoring (`helixa score-variants`):** Quantify predicted activity changes (`alt − ref` and `delta_std`) for SNVs and indels directly from TSV/CSV tables or VCF files paired with a reference FASTA.
+- **In-silico mutagenesis & TF motif mapping (`helixa mutagenesis`, `helixa plot`):** Run exhaustive single-nucleotide mutagenesis (`3L + 1` perturbations in a single batched pass), detect activating and repressive TF binding sites on both strands with a built-in pure-NumPy PWM scanner (using the bundled core human promoter motif panel or any MEME/JASPAR file — zero external binaries required), and render 3-panel publication figures (PDF, PNG, or SVG).
+- **Multi-format custom training (`helixa train`):** Train single-fold or feature-grouped K-fold ensembles on new cell types or stimulus conditions directly from **TSV/CSV**, **BED + reference FASTA**, **pre-encoded CSR `.npy`**, or **PARM `.hdf5`** inputs, with automatic GPU mixed precision (`bf16`, `fp16` + `GradScaler`, or CPU `fp32`), EMA + BatchNorm resync, post-training affine calibration, and epoch/scatter diagnostics.
+- **Held-out evaluation & portable `safetensors` releases (`helixa evaluate`, `helixa export`):** Compute fragment-, feature-, and promoter-level test metrics with scatter plots, and load or distribute checksummed `safetensors` bundles from local paths or Hugging Face Hub via `HelixaEnsemble.from_pretrained("k562")`.
+
+### Architecture (`HelixaNet`)
+
+Each `HelixaNet` fold is a **517,143-parameter** fragment-native hybrid CNN–Transformer engineered for unaligned promoter fragments up to 600 bp (wrapped with 5′ `CAGTGAT` / 3′ `CACGACG` adaptors and centered zero-padding):
+
+```text
+DNA (4×600, masked) ─▶ Multi-Scale Hybrid Stem (k=7,11,15: RC + Dir + Dinuc Epistasis)
+                    ─▶ 3-Stage Mask-Aware Dilated ResNeXt-SE Trunk (64 → 96 → 128, L: 300 → 150 → 75)
+                    ─▶ Asymmetric Relative-Position Transformer + SwiGLU (75 tokens, 4 heads)
+                    ─▶ Mask-Aware Multi-Query Cross-Attention Readout (8 queries + max/mean + log len)
+                    ─▶ Per-Fold Affine Calibration & 5-Fold Ensemble Average
+```
+
+1. **Fragment-native masking:** A valid-base mask derived directly from the zero-padded one-hot input is propagated through every pooling, squeeze-and-excitation, and attention layer so short (70 bp) and long (600 bp) sequences are handled identically without TSS-alignment assumptions or padding leakage.
+2. **Multi-scale hybrid stem with dinucleotide epistasis (`k = 7, 11, 15`):** Each kernel scale splits filters 50/50 between reverse-complement-shared (orientation-agnostic) and strand-directional motif detectors, augmented with triple-centered ANOVA-orthogonal **dinucleotide epistasis** weights and Koo–Ploenzke `exp`/`SiLU` activations.
+3. **Dilated ResNeXt-SE trunk (`64 → 96 → 128`):** Three pre-activation grouped ResNeXt stages with dilations `(1, 2, 4)` and mask-aware max + average downsampling build local motif combinations.
+4. **Asymmetric Relative-Position Transformer + Multi-Query Readout:** A Pre-LN Transformer with asymmetric learned relative position biases (`75` tokens) and SwiGLU models directional motif-pair spacing and orientation grammar, followed by 8 learned cross-attention readout queries fused with masked global pooling, fragment length, and per-fold affine calibration.
+
+See [docs/architecture.md](docs/architecture.md) for the full Mermaid diagram, encoding rules, and calibration equations.
 
 ---
 
@@ -142,19 +161,6 @@ helixa train --train my_hepg2.tsv --output models/hepg2/ --cell-type HepG2 --fol
 helixa evaluate --input test_fold.bed.gz --reference-fasta hg19.fa.gz \
   --target-col Log2RPM_K562 --model k562 --output eval_k562/
 ```
-
----
-
-## Architecture
-
-`HelixaNet` is a compact, fragment-native hybrid CNN–Transformer engineered for unaligned variable-length promoter fragments up to 600 bp (wrapped with 5′ `CAGTGAT` and 3′ `CACGACG` adaptors and centered zero-padding):
-
-1. **Multi-Scale Hybrid Stem (`k = 7, 11, 15`)**: 50/50 reverse-complement-shared and strand-directional filters augmented with triple-centered ANOVA-orthogonal **dinucleotide epistasis** weights and Koo–Ploenzke `exp`/`SiLU` activations.
-2. **3-Stage Pre-Activation Grouped ResNeXt-SE Dilated Trunk (`64 → 96 → 128`)**: Dilations `(1, 2, 4)` with strict mask-aware max/average downsampling and mask-aware Squeeze-and-Excitation gating so padded tokens never leak into valid activations.
-3. **Asymmetric Relative-Position Transformer + SwiGLU**: Captures directional motif-pair spacing and orientation grammar across `L/8 = 75` tokens with strict key-padding masks.
-4. **Mask-Aware Multi-Query Cross-Attention Readout**: 8 learned readout queries fused with masked global max/mean pooling and `log(valid_len / seq_len)`, followed by post-training per-fold affine calibration.
-
-See [docs/architecture.md](docs/architecture.md) for full details and diagrams.
 
 ---
 
