@@ -25,15 +25,16 @@ import torch
 from torch.utils.data import Dataset
 
 from helixa.encoding import (
+    _BASE_BYTES_TABLE,
     ADAPTOR_3P,
     ADAPTOR_5P,
-    BASE_LUT,
     RC_CODE_LUT,
     SEQ_LEN,
-    encode_wrapped_seq_to_uint8,
 )
 
 logger = logging.getLogger(__name__)
+
+_EMPTY_TARGET_TENSOR: torch.Tensor = torch.empty(0, dtype=torch.float32)
 
 
 @dataclass
@@ -60,23 +61,23 @@ def concatenate_bundles(bundles: Sequence[CSRDatasetBundle]) -> CSRDatasetBundle
     if len(bundles) == 1:
         return bundles[0]
 
+    total_rows = sum(len(b) for b in bundles)
+    off_all = np.empty(total_rows + 1, dtype=np.int64)
     seq_parts: list[np.ndarray] = []
-    off_parts: list[np.ndarray] = []
     tgt_parts: list[np.ndarray] = []
     base = 0
+    pos = 0
     for b in bundles:
+        n_b = len(b)
         seq_parts.append(b.seq_concat)
-        off_parts.append(b.offsets[:-1] + base)
+        if n_b > 0:
+            np.add(b.offsets[:-1], base, out=off_all[pos : pos + n_b])
+            pos += n_b
         tgt_parts.append(b.targets)
         base += int(b.seq_concat.shape[0])
+    off_all[pos] = base
 
     seq_all = np.concatenate(seq_parts, axis=0)
-    off_all = np.empty(sum(int(o.shape[0]) for o in off_parts) + 1, dtype=np.int64)
-    pos = 0
-    for o in off_parts:
-        off_all[pos : pos + len(o)] = o
-        pos += len(o)
-    off_all[pos] = base
     tgt_all = np.concatenate(tgt_parts, axis=0).astype(np.float32, copy=False)
 
     feat_ids: np.ndarray | None = None
@@ -102,7 +103,8 @@ def concatenate_bundles(bundles: Sequence[CSRDatasetBundle]) -> CSRDatasetBundle
             shifted_parts: list[np.ndarray] = []
             for b in bundles:
                 assert b.feat_ids is not None
-                shifted_parts.append(b.feat_ids.astype(np.int32) + offset_fid)
+                fids_i32 = b.feat_ids.astype(np.int32, copy=False)
+                shifted_parts.append(fids_i32 if offset_fid == 0 else fids_i32 + offset_fid)
                 if len(b.feat_ids) > 0:
                     offset_fid += int(b.feat_ids.max()) + 1
             feat_ids = np.concatenate(shifted_parts, axis=0)
@@ -133,26 +135,38 @@ def concatenate_bundles(bundles: Sequence[CSRDatasetBundle]) -> CSRDatasetBundle
 def subset_bundle(bundle: CSRDatasetBundle, indices: np.ndarray) -> CSRDatasetBundle:
     """Slice a ``CSRDatasetBundle`` by integer index array, preserving CSR compaction."""
     idx = np.asarray(indices, dtype=np.int64)
+    n = int(idx.shape[0])
     off0 = bundle.offsets[idx]
     off1 = bundle.offsets[idx + 1]
     lens = off1 - off0
-    new_offsets = np.empty(len(idx) + 1, dtype=np.int64)
+    new_offsets = np.empty(n + 1, dtype=np.int64)
     new_offsets[0] = 0
     np.cumsum(lens, out=new_offsets[1:])
     new_seq = np.empty(int(new_offsets[-1]), dtype=np.uint8)
-    for j in range(len(idx)):
-        ln = int(lens[j])
-        if ln > 0:
-            new_seq[int(new_offsets[j]) : int(new_offsets[j + 1])] = bundle.seq_concat[
-                int(off0[j]) : int(off1[j])
-            ]
+    src_seq = bundle.seq_concat
+
+    chunk = 65536
+    for st in range(0, n, chunk):
+        en = min(st + chunk, n)
+        for ln, d0, d1, s0, s1 in zip(
+            lens[st:en].tolist(),
+            new_offsets[st:en].tolist(),
+            new_offsets[st + 1 : en + 1].tolist(),
+            off0[st:en].tolist(),
+            off1[st:en].tolist(),
+            strict=True,
+        ):
+            if ln > 0:
+                new_seq[d0:d1] = src_seq[s0:s1]
+
+    # Fancy indexing by integer ndarray always allocates fresh contiguous arrays
     return CSRDatasetBundle(
         seq_concat=new_seq,
         offsets=new_offsets,
-        targets=bundle.targets[idx].astype(np.float32, copy=True),
-        feat_ids=bundle.feat_ids[idx].copy() if bundle.feat_ids is not None else None,
-        sense=bundle.sense[idx].copy() if bundle.sense is not None else None,
-        feat_type=bundle.feat_type[idx].copy() if bundle.feat_type is not None else None,
+        targets=bundle.targets[idx].astype(np.float32, copy=False),
+        feat_ids=bundle.feat_ids[idx] if bundle.feat_ids is not None else None,
+        sense=bundle.sense[idx] if bundle.sense is not None else None,
+        feat_type=bundle.feat_type[idx] if bundle.feat_type is not None else None,
         n_dropped_nonfinite=0,
         feat_names=list(bundle.feat_names) if bundle.feat_names is not None else None,
     )
@@ -172,6 +186,8 @@ class BatchedCSRFragmentDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         seed: int,
         seq_len: int = SEQ_LEN,
         drop_last: bool = False,
+        return_targets: bool = True,
+        subset_indices: np.ndarray | None = None,
     ) -> None:
         self.seq_concat = seq_concat
         self.offsets = offsets
@@ -180,10 +196,18 @@ class BatchedCSRFragmentDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.random_pad = bool(random_pad)
         self.seed = int(seed)
         self.seq_len = int(seq_len)
-        n = int(targets.shape[0])
+        self.return_targets = bool(return_targets)
+        self.subset_indices = (
+            np.asarray(subset_indices, dtype=np.int64) if subset_indices is not None else None
+        )
+        n = (
+            int(self.subset_indices.shape[0])
+            if self.subset_indices is not None
+            else int(targets.shape[0])
+        )
         if shuffle:
             rng = np.random.default_rng(self.seed)
-            self.order = rng.permutation(n).astype(np.int64)
+            self.order = rng.permutation(n).astype(np.int64, copy=False)
         else:
             self.order = np.arange(n, dtype=np.int64)
         if drop_last:
@@ -197,11 +221,14 @@ class BatchedCSRFragmentDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     def __getitem__(self, batch_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         st = batch_idx * self.batch_size
         en = min(st + self.batch_size, int(self.order.shape[0]))
-        idx = self.order[st:en]
-        bsz = int(idx.shape[0])
+        local_idx = self.order[st:en]
+        csr_idx = (
+            self.subset_indices[local_idx] if self.subset_indices is not None else local_idx
+        )
+        bsz = int(local_idx.shape[0])
 
-        off0 = self.offsets[idx]
-        off1 = self.offsets[idx + 1]
+        off0 = self.offsets[csr_idx]
+        off1 = self.offsets[csr_idx + 1]
         lens = np.minimum(off1 - off0, self.seq_len)
 
         codes = np.full((bsz, self.seq_len), 4, dtype=np.uint8)
@@ -213,14 +240,18 @@ class BatchedCSRFragmentDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             pad_starts = (self.seq_len - lens) // 2
 
         seq_buf = self.seq_concat
-        for j in range(bsz):
-            ln = int(lens[j])
+        for j, (ln, ps, s0) in enumerate(
+            zip(lens.tolist(), pad_starts.tolist(), off0.tolist(), strict=True)
+        ):
             if ln > 0:
-                ps = int(pad_starts[j])
-                s0 = int(off0[j])
                 codes[j, ps : ps + ln] = seq_buf[s0 : s0 + ln]
 
-        y = self.targets[idx].astype(np.float32, copy=True)
+        if not self.return_targets:
+            return torch.from_numpy(codes), _EMPTY_TARGET_TENSOR
+
+        y = self.targets[local_idx]
+        if y.dtype != np.float32:
+            y = y.astype(np.float32)
         return torch.from_numpy(codes), torch.from_numpy(y)
 
 
@@ -228,12 +259,13 @@ def _pack_encoded_list(encoded: list[np.ndarray]) -> tuple[np.ndarray, np.ndarra
     n = len(encoded)
     offsets = np.empty(n + 1, dtype=np.int64)
     offsets[0] = 0
-    lens = np.array([arr.shape[0] for arr in encoded], dtype=np.int64)
+    lens = np.fromiter((arr.shape[0] for arr in encoded), dtype=np.int64, count=n)
     np.cumsum(lens, out=offsets[1:])
-    seq_concat = np.empty(int(offsets[-1]), dtype=np.uint8)
-    for i, arr in enumerate(encoded):
-        if arr.shape[0] > 0:
-            seq_concat[int(offsets[i]) : int(offsets[i + 1])] = arr
+    if offsets[-1] == 0:
+        return np.empty(0, dtype=np.uint8), offsets
+    seq_concat = np.concatenate(encoded, axis=0)
+    if seq_concat.dtype != np.uint8:
+        seq_concat = seq_concat.astype(np.uint8)
     return seq_concat, offsets
 
 
@@ -260,16 +292,25 @@ def load_tsv_dataset(
     """Load a TSV or CSV (plain or ``.gz``) dataset into a compact ``CSRDatasetBundle``."""
     fpath = Path(path)
     delimiter = sep if sep is not None else _infer_sep(fpath)
-    df = pd.read_csv(fpath, sep=delimiter, nrows=max_rows, low_memory=False)
+    headers = list(pd.read_csv(fpath, sep=delimiter, nrows=0).columns)
 
-    if seq_col not in df.columns:
+    if seq_col not in headers:
         raise KeyError(
-            f"Sequence column '{seq_col}' not found in {fpath}. Available: {list(df.columns)}"
+            f"Sequence column '{seq_col}' not found in {fpath}. Available: {headers}"
         )
-    if target_col not in df.columns:
+    if target_col not in headers:
         raise KeyError(
-            f"Target column '{target_col}' not found in {fpath}. Available: {list(df.columns)}"
+            f"Target column '{target_col}' not found in {fpath}. Available: {headers}"
         )
+
+    header_set = set(headers)
+    needed_cols = [seq_col, target_col]
+    for opt_col in (feat_col, sense_col, feat_type_col):
+        if opt_col is not None and opt_col in header_set:
+            needed_cols.append(opt_col)
+    usecols = list(dict.fromkeys(needed_cols))
+
+    df = pd.read_csv(fpath, sep=delimiter, usecols=usecols, nrows=max_rows, low_memory=False)
 
     raw_targets = pd.to_numeric(df[target_col], errors="coerce").to_numpy(dtype=np.float64)
     finite_mask = np.isfinite(raw_targets)
@@ -283,40 +324,69 @@ def load_tsv_dataset(
         )
 
     notna_mask = df[seq_col].notna().to_numpy(dtype=bool)
-    raw_seqs = df[seq_col].fillna("").astype(str).to_numpy()
-    non_empty_mask = notna_mask & np.array([bool("".join(s.split())) for s in raw_seqs], dtype=bool)
-    n_dropped_empty = int((finite_mask & ~non_empty_mask).sum())
+    cand_indices = np.flatnonzero(finite_mask & notna_mask)
+
+    a5_bytes = adaptor_5p.encode("ascii", errors="replace").translate(_BASE_BYTES_TABLE)
+    a3_bytes = adaptor_3p.encode("ascii", errors="replace").translate(_BASE_BYTES_TABLE)
+    a5_len = len(a5_bytes)
+    a3_len = len(a3_bytes)
+    n_a5_cap = min(a5_len, max(0, seq_len))
+    a5_prefix = a5_bytes[:n_a5_cap]
+    rem_after_a5 = max(0, seq_len - n_a5_cap)
+
+    seq_buf = bytearray()
+    offsets_list: list[int] = [0]
+    valid_indices_list: list[int] = []
+
+    if cand_indices.size > 0:
+        cand_seqs = df[seq_col].iloc[cand_indices].astype(str).tolist()
+        for row_idx, raw_s in zip(cand_indices.tolist(), cand_seqs, strict=True):
+            cleaned = "".join(raw_s.split())
+            if not cleaned:
+                continue
+            valid_indices_list.append(row_idx)
+            if seq_len > 0:
+                if n_a5_cap > 0:
+                    seq_buf.extend(a5_prefix)
+                n_seq = min(len(cleaned), rem_after_a5)
+                if n_seq > 0:
+                    seq_buf.extend(
+                        cleaned[:n_seq]
+                        .encode("ascii", errors="replace")
+                        .translate(_BASE_BYTES_TABLE)
+                    )
+                n_a3 = min(a3_len, rem_after_a5 - n_seq)
+                if n_a3 > 0:
+                    seq_buf.extend(a3_bytes[:n_a3])
+            offsets_list.append(len(seq_buf))
+
+    n_dropped_empty = int(finite_mask.sum()) - len(valid_indices_list)
     if n_dropped_empty > 0:
         logger.warning("Dropped %d rows with empty sequences from %s", n_dropped_empty, fpath)
 
-    valid_mask = finite_mask & non_empty_mask
-    df_valid = df.loc[valid_mask].reset_index(drop=True)
-    targets = raw_targets[valid_mask].astype(np.float32)
-
-    encoded = [
-        encode_wrapped_seq_to_uint8(
-            s, adaptor_5p=adaptor_5p, adaptor_3p=adaptor_3p, max_len=seq_len
-        )
-        for s in df_valid[seq_col].astype(str)
-    ]
-    seq_concat, offsets = _pack_encoded_list(encoded)
+    valid_idx = np.asarray(valid_indices_list, dtype=np.int64)
+    targets = raw_targets[valid_idx].astype(np.float32)
+    seq_concat = (
+        np.frombuffer(seq_buf, dtype=np.uint8) if seq_buf else np.empty(0, dtype=np.uint8)
+    )
+    offsets = np.asarray(offsets_list, dtype=np.int64)
 
     feat_ids: np.ndarray | None = None
     feat_names: list[str] | None = None
-    if feat_col is not None and feat_col in df_valid.columns:
-        cat = pd.Categorical(df_valid[feat_col].astype(str))
+    if feat_col is not None and feat_col in df.columns:
+        cat = pd.Categorical(df[feat_col].iloc[valid_idx].astype(str))
         feat_ids = cat.codes.astype(np.int32)
         feat_names = [str(c) for c in cat.categories]
 
     sense: np.ndarray | None = None
-    if sense_col is not None and sense_col in df_valid.columns:
-        col_str = df_valid[sense_col].astype(str).str.strip().str.lower()
+    if sense_col is not None and sense_col in df.columns:
+        col_str = df[sense_col].iloc[valid_idx].astype(str).str.strip().str.lower()
         sense = col_str.isin({"1", "true", "+", "sense"}).to_numpy(dtype=np.uint8)
 
     feat_type: np.ndarray | None = None
-    if feat_type_col is not None and feat_type_col in df_valid.columns:
+    if feat_type_col is not None and feat_type_col in df.columns:
         feat_type = (
-            pd.to_numeric(df_valid[feat_type_col], errors="coerce")
+            pd.to_numeric(df[feat_type_col].iloc[valid_idx], errors="coerce")
             .fillna(-1)
             .to_numpy(dtype=np.int8)
         )
@@ -334,28 +404,75 @@ def load_tsv_dataset(
 
 
 def _load_reference_chrom_codes(
-    fasta_path: Path, keep_chroms: set[str] | None = None
+    fasta_path: Path,
+    keep_chroms: set[str] | None = None,
+    *,
+    _chunk_size: int = 16 << 20,
 ) -> dict[str, np.ndarray]:
     """Load reference FASTA (plain or .gz) chromosomes directly as compact uint8 arrays."""
     opener = gzip.open if fasta_path.suffix.lower() == ".gz" else open
     chrom_arrays: dict[str, np.ndarray] = {}
     cur_name: str | None = None
-    chunks: list[bytes] = []
+    cur_keep = False
+    cur_buf = bytearray()
+    header_buf = bytearray()
+    in_header = False
+    at_line_start = True
+
+    def _flush_chrom() -> None:
+        nonlocal cur_buf
+        if cur_name is not None and cur_keep:
+            chrom_arrays[cur_name] = (
+                np.frombuffer(cur_buf, dtype=np.uint8) if cur_buf else np.empty(0, dtype=np.uint8)
+            )
+            cur_buf = bytearray()
 
     with opener(fasta_path, "rb") as fh:
-        for line in fh:
-            if line.startswith(b">"):
-                if cur_name is not None and (keep_chroms is None or cur_name in keep_chroms):
-                    raw = b"".join(chunks)
-                    chrom_arrays[cur_name] = BASE_LUT[np.frombuffer(raw, dtype=np.uint8)].copy()
-                cur_name = line[1:].strip().split()[0].decode("ascii", errors="replace")
-                chunks = []
-            elif cur_name is not None and (keep_chroms is None or cur_name in keep_chroms):
-                chunks.append(line.rstrip(b"\r\n"))
+        while True:
+            chunk = fh.read(_chunk_size)
+            if not chunk:
+                break
+            pos = 0
+            n = len(chunk)
+            while pos < n:
+                if in_header:
+                    nl = chunk.find(b"\n", pos)
+                    if nl == -1:
+                        header_buf.extend(chunk[pos:])
+                        break
+                    header_buf.extend(chunk[pos:nl])
+                    parts = bytes(header_buf).strip().split()
+                    cur_name = parts[0].decode("ascii", errors="replace") if parts else ""
+                    cur_keep = keep_chroms is None or cur_name in keep_chroms
+                    header_buf.clear()
+                    in_header = False
+                    at_line_start = True
+                    pos = nl + 1
+                else:
+                    if at_line_start and chunk[pos] == 62:  # '>'
+                        _flush_chrom()
+                        in_header = True
+                        at_line_start = False
+                        pos += 1
+                        continue
+                    nxt = chunk.find(b"\n>", pos)
+                    if nxt == -1:
+                        if cur_name is not None and cur_keep:
+                            cur_buf.extend(chunk[pos:].translate(_BASE_BYTES_TABLE, delete=b"\r\n"))
+                        at_line_start = chunk[n - 1] == 10  # '\n'
+                        break
+                    if cur_name is not None and cur_keep:
+                        cur_buf.extend(chunk[pos:nxt].translate(_BASE_BYTES_TABLE, delete=b"\r\n"))
+                    _flush_chrom()
+                    in_header = True
+                    at_line_start = False
+                    pos = nxt + 2
 
-    if cur_name is not None and (keep_chroms is None or cur_name in keep_chroms):
-        raw = b"".join(chunks)
-        chrom_arrays[cur_name] = BASE_LUT[np.frombuffer(raw, dtype=np.uint8)].copy()
+    if in_header:
+        parts = bytes(header_buf).strip().split()
+        cur_name = parts[0].decode("ascii", errors="replace") if parts else ""
+        cur_keep = keep_chroms is None or cur_name in keep_chroms
+    _flush_chrom()
     return chrom_arrays
 
 
@@ -375,33 +492,43 @@ def load_bed_fasta_dataset(
     """
     bpath = Path(bed_path)
     fpath = Path(fasta_path)
-    df = pd.read_csv(bpath, sep="\t", nrows=max_rows, low_memory=False)
+    headers = list(pd.read_csv(bpath, sep="\t", nrows=0).columns)
 
-    chr_col = "chr" if "chr" in df.columns else ("chrom" if "chrom" in df.columns else None)
-    if chr_col is None or "start" not in df.columns or "end" not in df.columns:
+    chr_col = "chr" if "chr" in headers else ("chrom" if "chrom" in headers else None)
+    if chr_col is None or "start" not in headers or "end" not in headers:
         raise KeyError(
-            f"BED file {bpath} must contain 'chr'/'chrom', 'start', and 'end'. "
-            f"Found: {list(df.columns)}"
+            f"BED file {bpath} must contain 'chr'/'chrom', 'start', and 'end'. Found: {headers}"
         )
-    if target_col not in df.columns:
-        raise KeyError(
-            f"Target column '{target_col}' not found in {bpath}. Found: {list(df.columns)}"
-        )
+    if target_col not in headers:
+        raise KeyError(f"Target column '{target_col}' not found in {bpath}. Found: {headers}")
 
-    needed_chroms = set(df[chr_col].astype(str).unique())
+    header_set = set(headers)
+    needed_cols = [chr_col, "start", "end", target_col]
+    for opt_col in ("strand", "FEAT", "FEATsense", "FEATtype"):
+        if opt_col in header_set:
+            needed_cols.append(opt_col)
+    usecols = list(dict.fromkeys(needed_cols))
+
+    df = pd.read_csv(bpath, sep="\t", usecols=usecols, nrows=max_rows, low_memory=False)
+
+    chroms_arr = df[chr_col].astype(str).to_numpy()
+    u_chroms, chrom_inv = np.unique(chroms_arr, return_inverse=True)
+    needed_chroms = set(u_chroms.tolist())
     chrom_codes = _load_reference_chrom_codes(fpath, keep_chroms=needed_chroms)
-    chrom_lens = {k: int(v.shape[0]) for k, v in chrom_codes.items()}
 
     raw_targets = pd.to_numeric(df[target_col], errors="coerce").to_numpy(dtype=np.float64)
     finite_mask = np.isfinite(raw_targets)
     n_dropped_nonfinite = int((~finite_mask).sum())
 
-    chroms_arr = df[chr_col].astype(str).to_numpy()
     starts_arr = pd.to_numeric(df["start"], errors="coerce").fillna(-1).to_numpy(dtype=np.int64)
     ends_arr = pd.to_numeric(df["end"], errors="coerce").fillna(-1).to_numpy(dtype=np.int64)
 
-    in_chrom = np.array([c in chrom_lens for c in chroms_arr], dtype=bool)
-    c_lens = np.array([chrom_lens.get(c, 0) for c in chroms_arr], dtype=np.int64)
+    u_in = np.array([c in chrom_codes for c in u_chroms], dtype=bool)
+    u_lens = np.array(
+        [int(chrom_codes[c].shape[0]) if c in chrom_codes else 0 for c in u_chroms], dtype=np.int64
+    )
+    in_chrom = u_in[chrom_inv]
+    c_lens = u_lens[chrom_inv]
     in_bounds = (starts_arr >= 0) & (ends_arr > starts_arr) & (ends_arr <= c_lens)
 
     n_missing_chrom = int((finite_mask & ~in_chrom).sum())
@@ -415,22 +542,25 @@ def load_bed_fasta_dataset(
             n_oob,
         )
 
-    valid = finite_mask & in_chrom & in_bounds
-    df_valid = df.loc[valid].reset_index(drop=True)
-    targets = raw_targets[valid].astype(np.float32)
+    valid_idx = np.flatnonzero(finite_mask & in_chrom & in_bounds)
+    targets = raw_targets[valid_idx].astype(np.float32)
 
-    n = len(df_valid)
-    v_chroms = df_valid[chr_col].astype(str).to_numpy()
-    v_starts = df_valid["start"].to_numpy(dtype=np.int64)
-    v_ends = df_valid["end"].to_numpy(dtype=np.int64)
-    v_strands = (
-        df_valid["strand"].astype(str).to_numpy()
-        if "strand" in df_valid.columns
-        else np.full(n, "+")
+    n = int(valid_idx.shape[0])
+    v_chrom_inv = chrom_inv[valid_idx]
+    v_starts = starts_arr[valid_idx]
+    v_ends = ends_arr[valid_idx]
+    v_is_minus = (
+        (df["strand"].iloc[valid_idx].astype(str).to_numpy() == "-")
+        if "strand" in df.columns
+        else np.zeros(n, dtype=bool)
     )
 
-    a5_codes = BASE_LUT[np.frombuffer(adaptor_5p.encode("ascii", errors="replace"), dtype=np.uint8)]
-    a3_codes = BASE_LUT[np.frombuffer(adaptor_3p.encode("ascii", errors="replace"), dtype=np.uint8)]
+    a5_codes = np.frombuffer(
+        adaptor_5p.encode("ascii", errors="replace").translate(_BASE_BYTES_TABLE), dtype=np.uint8
+    )
+    a3_codes = np.frombuffer(
+        adaptor_3p.encode("ascii", errors="replace").translate(_BASE_BYTES_TABLE), dtype=np.uint8
+    )
     a5_len = int(a5_codes.shape[0])
     a3_len = int(a3_codes.shape[0])
 
@@ -439,46 +569,71 @@ def load_bed_fasta_dataset(
     offsets = np.empty(n + 1, dtype=np.int64)
     offsets[0] = 0
     np.cumsum(wrapped_lens, out=offsets[1:])
-    seq_concat = np.full(int(offsets[-1]), 4, dtype=np.uint8)
+    seq_concat = np.empty(int(offsets[-1]), dtype=np.uint8)
 
-    for i in range(n):
-        ch_arr = chrom_codes[v_chroms[i]]
-        frag = ch_arr[int(v_starts[i]) : int(v_ends[i])]
-        if v_strands[i] == "-":
-            frag = RC_CODE_LUT[frag[::-1]]
-        out_st = int(offsets[i])
-        out_end = int(offsets[i + 1])
-        wlen = out_end - out_st
-        pos = out_st
-        n_a5 = min(a5_len, wlen)
-        if n_a5 > 0:
-            seq_concat[pos : pos + n_a5] = a5_codes[:n_a5]
-            pos += n_a5
-        rem = out_end - pos
-        n_frag = min(int(frag.shape[0]), rem)
-        if n_frag > 0:
-            seq_concat[pos : pos + n_frag] = frag[:n_frag]
-            pos += n_frag
-        rem = out_end - pos
-        if rem > 0:
-            seq_concat[pos : pos + rem] = a3_codes[:rem]
+    if n > 0:
+        order = np.argsort(v_chrom_inv, kind="mergesort")
+        sorted_cids = v_chrom_inv[order]
+        boundaries = np.flatnonzero(np.diff(sorted_cids)) + 1
+        group_starts = np.concatenate(([0], boundaries))
+        group_ends = np.concatenate((boundaries, [n]))
+
+        for gs, ge in zip(group_starts.tolist(), group_ends.tolist(), strict=True):
+            rows = order[gs:ge]
+            cname = str(u_chroms[int(sorted_cids[gs])])
+            ch_arr = chrom_codes[cname]
+            clen = int(ch_arr.shape[0])
+            row_minus = v_is_minus[rows]
+            rc_arr = RC_CODE_LUT[ch_arr[::-1]] if bool(np.any(row_minus)) else None
+
+            for st_g, en_g, out_st, out_end, is_m in zip(
+                v_starts[rows].tolist(),
+                v_ends[rows].tolist(),
+                offsets[rows].tolist(),
+                offsets[rows + 1].tolist(),
+                row_minus.tolist(),
+                strict=True,
+            ):
+                wlen = out_end - out_st
+                pos = out_st
+                n_a5 = min(a5_len, wlen)
+                if n_a5 > 0:
+                    seq_concat[pos : pos + n_a5] = a5_codes[:n_a5]
+                    pos += n_a5
+                rem = out_end - pos
+                frag_len = en_g - st_g
+                n_frag = min(frag_len, rem)
+                if n_frag > 0:
+                    if is_m:
+                        assert rc_arr is not None
+                        rc_st = clen - en_g
+                        seq_concat[pos : pos + n_frag] = rc_arr[rc_st : rc_st + n_frag]
+                    else:
+                        seq_concat[pos : pos + n_frag] = ch_arr[st_g : st_g + n_frag]
+                    pos += n_frag
+                rem = out_end - pos
+                if rem > 0:
+                    seq_concat[pos : pos + rem] = a3_codes[:rem]
+            del rc_arr
 
     feat_ids: np.ndarray | None = None
     feat_names: list[str] | None = None
-    if "FEAT" in df_valid.columns:
-        cat = pd.Categorical(df_valid["FEAT"].astype(str))
+    if "FEAT" in df.columns:
+        cat = pd.Categorical(df["FEAT"].iloc[valid_idx].astype(str))
         feat_ids = cat.codes.astype(np.int32)
         feat_names = [str(c) for c in cat.categories]
 
     sense: np.ndarray | None = None
-    if "FEATsense" in df_valid.columns:
-        s_str = df_valid["FEATsense"].astype(str).str.strip().str.lower()
+    if "FEATsense" in df.columns:
+        s_str = df["FEATsense"].iloc[valid_idx].astype(str).str.strip().str.lower()
         sense = s_str.isin({"true", "1", "+", "sense"}).to_numpy(dtype=np.uint8)
 
     feat_type: np.ndarray | None = None
-    if "FEATtype" in df_valid.columns:
+    if "FEATtype" in df.columns:
         feat_type = (
-            pd.to_numeric(df_valid["FEATtype"], errors="coerce").fillna(-1).to_numpy(dtype=np.int8)
+            pd.to_numeric(df["FEATtype"].iloc[valid_idx], errors="coerce")
+            .fillna(-1)
+            .to_numpy(dtype=np.int8)
         )
 
     return CSRDatasetBundle(
@@ -546,7 +701,7 @@ def _find_h5_key(fh: h5py.File, candidates: Sequence[str]) -> str | None:
 
 
 def _onehot_matrix_to_csr(
-    arr: np.ndarray, valid_indices: np.ndarray, seq_len: int
+    arr: np.ndarray | h5py.Dataset, valid_indices: np.ndarray, seq_len: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """Convert one-hot tensor ``(N, 4, L)`` or ``(N, L, 4)`` into compact CSR uint8 arrays."""
     if arr.ndim != 3:
@@ -560,25 +715,72 @@ def _onehot_matrix_to_csr(
                 f"Could not locate 4-channel DNA axis in HDF5 tensor shape {arr.shape}"
             )
 
-    encoded: list[np.ndarray] = []
-    for idx in valid_indices:
-        mat = np.asarray(arr[int(idx)], dtype=np.float32)
-        if channels_first:
-            mat = mat.T  # (L, 4)
-        base_max = mat.max(axis=1)
-        nonzero = np.flatnonzero(base_max > 0.5)
-        if nonzero.size == 0:
-            encoded.append(np.empty(0, dtype=np.uint8))
+    v_idx = np.asarray(valid_indices, dtype=np.int64)
+    n_valid = int(v_idx.shape[0])
+    if n_valid == 0:
+        return np.empty(0, dtype=np.uint8), np.zeros(1, dtype=np.int64)
+
+    is_strictly_sorted = n_valid <= 1 or bool(np.all(v_idx[1:] > v_idx[:-1]))
+    if not is_strictly_sorted:
+        u_idx, inv = np.unique(v_idx, return_inverse=True)
+        u_seq, u_off = _onehot_matrix_to_csr(arr, u_idx, seq_len=seq_len)
+        dummy_bundle = CSRDatasetBundle(
+            seq_concat=u_seq,
+            offsets=u_off,
+            targets=np.empty(u_idx.shape[0], dtype=np.float32),
+        )
+        reordered = subset_bundle(dummy_bundle, inv)
+        return reordered.seq_concat, reordered.offsets
+
+    n_total = int(arr.shape[0])
+    chunks = getattr(arr, "chunks", None)
+    chunk0 = int(chunks[0]) if chunks and chunks[0] else 1024
+    slab_rows = max(1024, chunk0)
+    seq_axis_len = int(arr.shape[2] if channels_first else arr.shape[1])
+    cols = np.arange(seq_axis_len, dtype=np.int64)[None, :]
+
+    seq_parts: list[np.ndarray] = []
+    offsets = np.empty(n_valid + 1, dtype=np.int64)
+    offsets[0] = 0
+    out_pos = 0
+    cum_len = 0
+
+    for st in range(0, n_total, slab_rows):
+        en = min(st + slab_rows, n_total)
+        lo = int(np.searchsorted(v_idx, st, side="left"))
+        hi = int(np.searchsorted(v_idx, en, side="left"))
+        if lo == hi:
             continue
-        s0 = int(nonzero[0])
-        s1 = int(nonzero[-1]) + 1
-        span = mat[s0:s1]
-        codes = np.argmax(span, axis=1).astype(np.uint8)
-        codes[span.max(axis=1) <= 0.5] = 4
-        if codes.shape[0] > seq_len:
-            codes = codes[:seq_len]
-        encoded.append(codes)
-    return _pack_encoded_list(encoded)
+        local = v_idx[lo:hi]
+        r0 = int(local[0])
+        r1 = int(local[-1]) + 1
+        raw_slab = np.asarray(arr[r0:r1], dtype=np.float32)
+        if local.shape[0] != (r1 - r0):
+            raw_slab = raw_slab[local - r0]
+        slab = np.transpose(raw_slab, (0, 2, 1)) if channels_first else raw_slab  # (B, L, 4)
+
+        mask = slab.max(axis=2) > 0.5
+        has_any = mask.any(axis=1)
+        s0 = mask.argmax(axis=1)
+        s1 = seq_axis_len - mask[:, ::-1].argmax(axis=1)
+        span_lens = np.where(has_any, np.minimum(s1 - s0, seq_len), 0)
+
+        codes_slab = np.argmax(slab, axis=2).astype(np.uint8)
+        codes_slab[~mask] = 4
+
+        keep_grid = (cols >= s0[:, None]) & (cols < (s0 + span_lens)[:, None])
+        packed = codes_slab[keep_grid]
+        if packed.size > 0:
+            seq_parts.append(packed)
+
+        b_cnt = local.shape[0]
+        np.cumsum(span_lens, out=offsets[out_pos + 1 : out_pos + 1 + b_cnt])
+        offsets[out_pos + 1 : out_pos + 1 + b_cnt] += cum_len
+        cum_len = int(offsets[out_pos + b_cnt])
+        out_pos += b_cnt
+
+    seq_concat = np.concatenate(seq_parts, axis=0) if seq_parts else np.empty(0, dtype=np.uint8)
+    return seq_concat, offsets
 
 
 def load_parm_hdf5(
@@ -591,6 +793,13 @@ def load_parm_hdf5(
     """Load one or more PARM-style HDF5 files containing one-hot tensors or DNA strings."""
     if not paths:
         raise ValueError("paths must contain at least one HDF5 file path.")
+    a5_bytes = adaptor_5p.encode("ascii", errors="replace").translate(_BASE_BYTES_TABLE)
+    a3_bytes = adaptor_3p.encode("ascii", errors="replace").translate(_BASE_BYTES_TABLE)
+    n_a5_cap = min(len(a5_bytes), max(0, seq_len))
+    a5_prefix = a5_bytes[:n_a5_cap]
+    rem_after_a5 = max(0, seq_len - n_a5_cap)
+    a3_len = len(a3_bytes)
+
     bundles: list[CSRDatasetBundle] = []
     for raw_p in paths:
         hpath = Path(raw_p)
@@ -628,19 +837,50 @@ def load_parm_hdf5(
             if x_ds.ndim == 3:
                 seq_concat, offsets = _onehot_matrix_to_csr(x_ds, valid_idx, seq_len=seq_len)
             elif x_ds.ndim == 1:
-                raw_strs = x_ds[:]
-                encoded: list[np.ndarray] = []
-                for idx in valid_idx:
-                    item = raw_strs[int(idx)]
-                    text = (
-                        item.decode("utf-8") if isinstance(item, (bytes, np.bytes_)) else str(item)
-                    )
-                    encoded.append(
-                        encode_wrapped_seq_to_uint8(
-                            text, adaptor_5p=adaptor_5p, adaptor_3p=adaptor_3p, max_len=seq_len
+                seq_buf = bytearray()
+                offsets_list: list[int] = [0]
+                n_total = int(x_ds.shape[0])
+                slab_rows = 4096
+                for st in range(0, n_total, slab_rows):
+                    en = min(st + slab_rows, n_total)
+                    lo = int(np.searchsorted(valid_idx, st, side="left"))
+                    hi = int(np.searchsorted(valid_idx, en, side="left"))
+                    if lo == hi:
+                        continue
+                    local = valid_idx[lo:hi]
+                    r0 = int(local[0])
+                    r1 = int(local[-1]) + 1
+                    raw_slab = x_ds[r0:r1]
+                    items = raw_slab if local.shape[0] == (r1 - r0) else raw_slab[local - r0]
+                    for item in items:
+                        text = (
+                            item.decode("utf-8")
+                            if isinstance(item, (bytes, np.bytes_))
+                            else str(item)
                         )
-                    )
-                seq_concat, offsets = _pack_encoded_list(encoded)
+                        cleaned = "".join(text.split())
+                        if not cleaned:
+                            raise ValueError("DNA sequence is empty or contains only whitespace.")
+                        if seq_len > 0:
+                            if n_a5_cap > 0:
+                                seq_buf.extend(a5_prefix)
+                            n_seq = min(len(cleaned), rem_after_a5)
+                            if n_seq > 0:
+                                seq_buf.extend(
+                                    cleaned[:n_seq]
+                                    .encode("ascii", errors="replace")
+                                    .translate(_BASE_BYTES_TABLE)
+                                )
+                            n_a3 = min(a3_len, rem_after_a5 - n_seq)
+                            if n_a3 > 0:
+                                seq_buf.extend(a3_bytes[:n_a3])
+                        offsets_list.append(len(seq_buf))
+                seq_concat = (
+                    np.frombuffer(seq_buf, dtype=np.uint8)
+                    if seq_buf
+                    else np.empty(0, dtype=np.uint8)
+                )
+                offsets = np.asarray(offsets_list, dtype=np.int64)
             else:
                 raise ValueError(
                     f"Unsupported HDF5 sequence dataset shape {x_ds.shape} for key '{x_key}'"

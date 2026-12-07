@@ -329,3 +329,245 @@ def test_write_fasta_large_plain_and_gz_roundtrip(tmp_path: Path) -> None:
         p = tmp_path / name
         write_fasta(records, p, line_width=lw)
         assert read_fasta(p) == records
+
+
+def test_load_tsv_usecols_and_keyerror_messages(tmp_path: Path) -> None:
+    tsv = tmp_path / "wide.tsv"
+    pd.DataFrame(
+        {
+            "unused_a": ["x1", "x2", "x3", "x4", "x5"],
+            "sequence": ["  AC GT ", "   \t ", "TGCA" * 10, "GGGG" * 10, np.nan],
+            "unused_b": [10, 20, 30, 40, 50],
+            "activity": [1.5, 2.0, float("nan"), 3.25, 4.0],
+            "FEAT": ["P2", "P1", "P1", "P1", "P3"],
+            "FEATsense": ["True", "False", "True", "false", "1"],
+            "FEATtype": [0, 1, 2, "bad", 0],
+        }
+    ).to_csv(tsv, sep="\t", index=False)
+
+    # Missing column error must still report ALL columns from the wide file
+    with pytest.raises(KeyError, match="unused_a"):
+        load_tsv_dataset(tsv, seq_col="missing_seq")
+    with pytest.raises(KeyError, match="unused_b"):
+        load_tsv_dataset(tsv, target_col="missing_target")
+
+    b = load_tsv_dataset(
+        tsv,
+        seq_col="sequence",
+        target_col="activity",
+        feat_col="FEAT",
+        sense_col="FEATsense",
+        feat_type_col="FEATtype",
+        seq_len=30,
+    )
+    assert len(b) == 2
+    assert b.n_dropped_nonfinite == 1
+    assert np.allclose(b.targets, [1.5, 3.25])
+    assert b.feat_names == ["P1", "P2"]
+    assert b.feat_ids is not None and b.feat_ids.tolist() == [1, 0]
+    assert b.sense is not None and b.sense.tolist() == [1, 0]
+    assert b.feat_type is not None and b.feat_type.tolist() == [0, -1]
+    assert np.array_equal(
+        b.seq_concat[b.offsets[0] : b.offsets[1]],
+        encode_wrapped_seq_to_uint8("ACGT", max_len=30),
+    )
+    assert np.array_equal(
+        b.seq_concat[b.offsets[1] : b.offsets[2]],
+        encode_wrapped_seq_to_uint8("GGGG" * 10, max_len=30),
+    )
+
+
+def test_load_reference_chrom_codes_chunk_boundaries_and_crlf(tmp_path: Path) -> None:
+    from helixa.data import _load_reference_chrom_codes
+    from helixa.encoding import BASE_LUT
+
+    # Includes CRLF, '>' inside header description, skipped contig, long unwrapped line, no EOF \n
+    raw_fa = (
+        b">chr1 desc with > symbol\r\n"
+        b"ACGTacgt\r\n"
+        b"NNggTT\n"
+        b">chrSkip ignore me\n"
+        b"CCCCCCCCCCCC\n"
+        b">chrUnwrapped extra\n" + b"ACGTN" * 40 + b"\n"
+        b">chrNoNewline\n"
+        b"ttGGaaCC"
+    )
+    plain = tmp_path / "ref.fa"
+    gz = tmp_path / "ref.fa.gz"
+    plain.write_bytes(raw_fa)
+    with gzip.open(gz, "wb") as fh:
+        fh.write(raw_fa)
+
+    expected = {
+        "chr1": BASE_LUT[np.frombuffer(b"ACGTacgtNNggTT", dtype=np.uint8)],
+        "chrUnwrapped": BASE_LUT[np.frombuffer(b"ACGTN" * 40, dtype=np.uint8)],
+        "chrNoNewline": BASE_LUT[np.frombuffer(b"ttGGaaCC", dtype=np.uint8)],
+    }
+    for path in (plain, gz):
+        for csize in (7, 13, 64, 1 << 16):
+            got = _load_reference_chrom_codes(
+                path,
+                keep_chroms={"chr1", "chrUnwrapped", "chrNoNewline"},
+                _chunk_size=csize,
+            )
+            assert set(got.keys()) == set(expected.keys())
+            for k, exp_arr in expected.items():
+                assert np.array_equal(got[k], exp_arr), f"Mismatch on {path.name} {k} chunk={csize}"
+
+
+def test_load_bed_fasta_wide_columns_and_truncation_both_strands(tmp_path: Path) -> None:
+    from helixa.encoding import reverse_complement
+
+    fa = tmp_path / "ref.fa"
+    c1 = "AACGTTGGCCAATTGGCCAACGTTACGTACGTAAAACCCCGGGGTTTT"  # 48 bp
+    c2 = "TTTTTTTTCCCCCCCCGGGGGGGGAAAAAAAA"  # 32 bp
+    write_fasta([("chr1", c1), ("chr2", c2)], fa)
+
+    bed = tmp_path / "wide.bed"
+    pd.DataFrame(
+        {
+            "chr": ["chr1", "chr1", "chr2", "chrMissing", "chr1"],
+            "start": [0, 4, 2, 0, 40],
+            "end": [40, 44, 20, 10, 99],
+            "strand": ["+", "-", "-", "+", "+"],
+            "extra_col": ["e0", "e1", "e2", "e3", "e4"],
+            "Log2RPM_K562": [1.0, 2.0, 3.0, 4.0, 5.0],
+            "FEAT": ["G2", "G1", "G2", "G3", "G4"],
+            "FEATsense": ["+", "-", "1", "1", "1"],
+            "FEATtype": [0, 1, 0, 0, 0],
+        }
+    ).to_csv(bed, sep="\t", index=False)
+
+    with pytest.raises(KeyError, match="extra_col"):
+        load_bed_fasta_dataset(bed, fa, target_col="no_such_col")
+
+    b = load_bed_fasta_dataset(bed, fa, target_col="Log2RPM_K562", seq_len=30)
+    assert len(b) == 3
+    exp_seqs = [
+        c1[0:40],
+        reverse_complement(c1[4:44]),
+        reverse_complement(c2[2:20]),
+    ]
+    for i, s in enumerate(exp_seqs):
+        got_frag = b.seq_concat[b.offsets[i] : b.offsets[i + 1]]
+        exp_frag = encode_wrapped_seq_to_uint8(s, max_len=30)
+        assert np.array_equal(got_frag, exp_frag)
+
+
+def test_onehot_matrix_to_csr_chunked_hdf5_all_zero_and_unsorted(tmp_path: Path) -> None:
+    from helixa.data import _onehot_matrix_to_csr
+
+    rng = np.random.default_rng(77)
+    n_rows, length = 30, 50
+    oh_cf = np.zeros((n_rows, 4, length), dtype=np.float32)
+    for i in range(n_rows):
+        if i in (0, 15):
+            continue  # all-zero row
+        st = int(rng.integers(0, 10))
+        en = int(rng.integers(25, length))
+        bases = rng.integers(0, 4, size=en - st)
+        oh_cf[i, bases, np.arange(st, en)] = 1.0
+        oh_cf[i, :, st + 3] = 0.25  # N base
+
+    h5_p = tmp_path / "chunked.h5"
+    with h5py.File(h5_p, "w") as fh:
+        fh.create_dataset("X_cf", data=oh_cf, chunks=(7, 4, length), compression="gzip")
+        fh.create_dataset(
+            "X_cl", data=np.transpose(oh_cf, (0, 2, 1)), chunks=(7, length, 4), compression="gzip"
+        )
+
+    def _ref(arr: np.ndarray, idxs: np.ndarray, seq_len: int) -> tuple[np.ndarray, np.ndarray]:
+        cf = arr.shape[1] == 4 and arr.shape[2] != 4
+        parts: list[np.ndarray] = []
+        for idx in idxs:
+            m = arr[int(idx)].T if cf else arr[int(idx)]
+            nz = np.flatnonzero(m.max(axis=1) > 0.5)
+            if nz.size == 0:
+                parts.append(np.empty(0, dtype=np.uint8))
+                continue
+            span = m[int(nz[0]) : int(nz[-1]) + 1]
+            c = np.argmax(span, axis=1).astype(np.uint8)
+            c[span.max(axis=1) <= 0.5] = 4
+            parts.append(c[:seq_len])
+        offs = np.zeros(len(parts) + 1, dtype=np.int64)
+        offs[1:] = np.cumsum([len(p) for p in parts])
+        cat = np.concatenate(parts) if offs[-1] > 0 else np.empty(0, dtype=np.uint8)
+        return cat, offs
+
+    with h5py.File(h5_p, "r") as fh:
+        for key, raw in (("X_cf", oh_cf), ("X_cl", np.transpose(oh_cf, (0, 2, 1)))):
+            for idxs in (
+                np.array([0, 1, 5, 14, 15, 29], dtype=np.int64),
+                np.array([29, 0, 15, 3, 3], dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+            ):
+                got_s, got_o = _onehot_matrix_to_csr(fh[key], idxs, seq_len=20)
+                exp_s, exp_o = _ref(raw, idxs, seq_len=20)
+                assert np.array_equal(got_o, exp_o)
+                assert np.array_equal(got_s, exp_s)
+
+
+def test_subset_bundle_concatenate_and_batched_dataset_index_view(tmp_path: Path) -> None:
+    from helixa.data import concatenate_bundles, subset_bundle
+
+    tsv = tmp_path / "b.tsv"
+    pd.DataFrame(
+        {
+            "sequence": ["ACGT" * (5 + i) for i in range(12)],
+            "activity": [float(i) * 0.5 for i in range(12)],
+            "FEAT": [f"F{i % 3}" for i in range(12)],
+            "FEATsense": [i % 2 == 0 for i in range(12)],
+            "FEATtype": [0] * 12,
+        }
+    ).to_csv(tsv, sep="\t", index=False)
+    full = load_tsv_dataset(
+        tsv, feat_col="FEAT", sense_col="FEATsense", feat_type_col="FEATtype", seq_len=128
+    )
+
+    sub_idx = np.array([1, 4, 7, 9, 10, 11], dtype=np.int64)
+    sub = subset_bundle(full, sub_idx)
+    cat = concatenate_bundles([sub, subset_bundle(full, np.array([0, 2], dtype=np.int64))])
+    assert len(cat) == 8
+
+    # Index-view BatchedCSRFragmentDataset must match compacted subset_bundle bit-for-bit
+    ds_sub = BatchedCSRFragmentDataset(
+        sub.seq_concat,
+        sub.offsets,
+        sub.targets,
+        batch_size=4,
+        random_pad=True,
+        shuffle=True,
+        seed=9,
+        seq_len=128,
+    )
+    ds_view = BatchedCSRFragmentDataset(
+        full.seq_concat,
+        full.offsets,
+        sub.targets,
+        batch_size=4,
+        random_pad=True,
+        shuffle=True,
+        seed=9,
+        seq_len=128,
+        subset_indices=sub_idx,
+    )
+    assert len(ds_sub) == len(ds_view)
+    for b_idx in range(len(ds_sub)):
+        x_a, y_a = ds_sub[b_idx]
+        x_b, y_b = ds_view[b_idx]
+        assert torch.equal(x_a, x_b)
+        assert torch.equal(y_a, y_b)
+
+    ds_notgt = BatchedCSRFragmentDataset(
+        full.seq_concat,
+        full.offsets,
+        full.targets,
+        batch_size=4,
+        random_pad=False,
+        shuffle=False,
+        seed=0,
+        seq_len=128,
+        return_targets=False,
+    )
+    x0, y0 = ds_notgt[0]
+    assert x0.shape == (4, 128) and y0.numel() == 0
