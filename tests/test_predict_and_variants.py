@@ -143,3 +143,169 @@ def test_score_variants_vcf_snv_and_indel(tmp_path: Path) -> None:
     assert df["id"].tolist() == ["rs_snv", "rs_snv", "rs_del"]
     assert df["alt"].tolist() == ["A", "C", "A"]
     assert np.allclose(df["delta_activity"], df["alt_activity"] - df["ref_activity"], atol=1e-6)
+
+
+def test_vcf_fai_and_streaming_parity_multiallelic_and_edge_windows(tmp_path: Path) -> None:
+    import gzip
+
+    from helixa.predict import _load_vcf_variants, _parse_fai
+
+    c1 = "acgtNRY" + "ACGT" * 58 + "ttgg"  # 243 bp (mixed case + IUPAC)
+    c2 = "GGCC" * 40  # 160 bp
+    c_unused = "AAAA" * 100
+
+    # Write LF FASTA + valid samtools .fai index
+    def _write_wrapped_and_fai(fa_path: Path, eol: bytes, lw: int = 50) -> None:
+        buf = bytearray()
+        fai_lines: list[str] = []
+        for name, seq in (("chr1", c1), ("chrUnused", c_unused), ("chr2", c2)):
+            buf.extend(f">{name} extra desc".encode("ascii") + eol)
+            offset = len(buf)
+            for i in range(0, len(seq), lw):
+                buf.extend(seq[i : i + lw].encode("ascii") + eol)
+            fai_lines.append(f"{name}\t{len(seq)}\t{offset}\t{lw}\t{lw + len(eol)}\n")
+        fa_path.write_bytes(bytes(buf))
+        Path(f"{fa_path}.fai").write_text("".join(fai_lines), encoding="utf-8")
+
+    fa_fai_lf = tmp_path / "ref_lf.fa"
+    fa_fai_crlf = tmp_path / "ref_crlf.fa"
+    fa_stream = tmp_path / "ref_stream.fa"
+    fa_gz = tmp_path / "ref.fa.gz"
+
+    _write_wrapped_and_fai(fa_fai_lf, b"\n")
+    _write_wrapped_and_fai(fa_fai_crlf, b"\r\n")
+    fa_stream.write_bytes(fa_fai_lf.read_bytes())  # no .fai companion
+    with gzip.open(fa_gz, "wb") as fh:
+        fh.write(fa_fai_lf.read_bytes())
+
+    assert "chr1" in _parse_fai(Path(f"{fa_fai_lf}.fai"))
+
+    vcf = tmp_path / "vars.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t2\tnear_start\tCG\tAA,T\t.\tPASS\t.\n"
+        "chr1\t5\tiupac_ok\tN\tA\t.\tPASS\t.\n"
+        "chr1\t241\tnear_end\tTG\tCC\t.\tPASS\t.\n"
+        "chr2\t80\t.\tC\tG,*\t.\tPASS\t.\n"
+        "chrMissing\t10\tmiss\tA\tC\t.\tPASS\t.\n"
+        "chr1\t9999\toob\tA\tC\t.\tPASS\t.\n",
+        encoding="utf-8",
+    )
+
+    m_stream, r_stream, a_stream = _load_vcf_variants(vcf, fa_stream, window_size=100)
+    m_gz, r_gz, a_gz = _load_vcf_variants(vcf, fa_gz, window_size=100)
+    m_lf, r_lf, a_lf = _load_vcf_variants(vcf, fa_fai_lf, window_size=100)
+    m_crlf, r_crlf, a_crlf = _load_vcf_variants(vcf, fa_fai_crlf, window_size=100)
+
+    assert len(m_stream) == 5
+    assert m_stream == m_gz == m_lf == m_crlf
+    assert r_stream == r_gz == r_lf == r_crlf
+    assert a_stream == a_gz == a_lf == a_crlf
+
+    # REF mismatch preserves exact uppercase IUPAC char in error message
+    bad_vcf = tmp_path / "bad.vcf"
+    bad_vcf.write_text(
+        "#CHROM\tPOS\tID\tREF\tALT\nchr1\t6\tbad1\tA\tC\n", encoding="utf-8"
+    )
+    for ref_p in (fa_stream, fa_fai_lf):
+        with pytest.raises(ValueError, match="reference FASTA has 'R'"):
+            _load_vcf_variants(bad_vcf, ref_p, window_size=100)
+
+
+def test_score_variants_deduplication_parity(tmp_path: Path) -> None:
+    ens = _make_mini_ensemble(n_folds=2)
+    base = "ACGT" * 25
+    alts = [base[:i] + "C" + base[i + 1 :] for i in range(0, 12, 2)]
+    # Repeat both ref_seq (all 8 rows share base) and some alt_seq
+    ref_list = [base] * 8
+    alt_list = alts + alts[:2]
+    tsv = tmp_path / "tiled.tsv"
+    pd.DataFrame({"ref_seq": ref_list, "alt_seq": alt_list}).to_csv(tsv, sep="\t", index=False)
+
+    seen_rows: list[int] = []
+    orig_predict_codes = ens.predict_codes
+
+    def _spy_predict_codes(codes: np.ndarray, **kwargs: object) -> object:
+        seen_rows.append(int(codes.shape[0]))
+        return orig_predict_codes(codes, **kwargs)  # type: ignore[call-overload]
+
+    ens.predict_codes = _spy_predict_codes  # type: ignore[method-assign]
+    res = score_variants(ens, tsv, batch_size=4)
+    ens.predict_codes = orig_predict_codes  # type: ignore[method-assign]
+
+    # 1 unique ref + 6 unique alts = 7 unique sequences (< 16 total ref+alt)
+    assert seen_rows == [7]
+
+    all_mean, all_folds = ens.predict(ref_list + alt_list, batch_size=4, return_fold_preds=True)
+    ref_exp = all_mean[:8]
+    alt_exp = all_mean[8:]
+    delta_exp = alt_exp - ref_exp
+    assert np.allclose(res["ref_activity"].to_numpy(), ref_exp, atol=1e-6)
+    assert np.allclose(res["alt_activity"].to_numpy(), alt_exp, atol=1e-6)
+    assert np.allclose(res["delta_activity"].to_numpy(), delta_exp, atol=1e-6)
+    assert np.all(res["ref_activity"].to_numpy() == res["ref_activity"].iloc[0])
+
+
+def test_load_tabular_variants_wide_columns_and_errors(tmp_path: Path) -> None:
+    from helixa.predict import _load_tabular_variants
+
+    base = "ACGT" * 10
+    # Wide TSV without 'id' column (schema 1)
+    tsv1 = tmp_path / "wide1.tsv"
+    pd.DataFrame(
+        {
+            "unused_x": ["u1", "u2"],
+            "ref_seq": [base, base],
+            "alt_seq": ["CCGT" + base[4:], "TCGT" + base[4:]],
+            "unused_y": [1, 2],
+        }
+    ).to_csv(tsv1, sep="\t", index=False)
+    m1, r1, a1 = _load_tabular_variants(tsv1)
+    assert [row["id"] for row in m1] == ["var_0", "var_1"]
+    assert len(r1) == 2 and len(a1) == 2
+
+    # Wide CSV with one_based=True (schema 2)
+    csv2 = tmp_path / "wide2.csv"
+    pd.DataFrame(
+        {
+            "extra": [9],
+            "sequence": [base.lower()],
+            "pos": [1],
+            "ref": ["a"],
+            "alt": ["g"],
+        }
+    ).to_csv(csv2, index=False)
+    m2, r2, a2 = _load_tabular_variants(csv2, one_based=True)
+    assert m2 == [{"id": "var_0", "pos": 1, "ref": "A", "alt": "G"}]
+    assert r2 == [base] and a2 == ["G" + base[1:]]
+
+    # Missing required columns must still report all header columns
+    bad = tmp_path / "bad.tsv"
+    pd.DataFrame({"foo": [1], "bar": [2]}).to_csv(bad, sep="\t", index=False)
+    with pytest.raises(ValueError, match="foo"):
+        _load_tabular_variants(bad)
+
+
+def test_predict_sequences_no_fold_std_parity() -> None:
+    ens = _make_mini_ensemble(n_folds=2)
+    seqs = ["ACGT" * 15, "TATA" * 15]
+    seen_flags: list[bool] = []
+    orig = ens.predict_codes
+
+    def _spy(codes: np.ndarray, batch_size: int = 512, return_fold_preds: bool = False) -> object:
+        seen_flags.append(bool(return_fold_preds))
+        return orig(  # type: ignore[call-overload]
+            codes, batch_size=batch_size, return_fold_preds=return_fold_preds
+        )
+
+    ens.predict_codes = _spy  # type: ignore[method-assign]
+    df_no_std = predict_sequences(ens, seqs, include_fold_std=False, batch_size=2)
+    df_std = predict_sequences(ens, seqs, include_fold_std=True, batch_size=2)
+    ens.predict_codes = orig  # type: ignore[method-assign]
+
+    assert seen_flags == [False, True]
+    assert list(df_no_std.columns) == ["sequence", "header", "prediction_K562"]
+    assert np.allclose(
+        df_no_std["prediction_K562"].to_numpy(), df_std["prediction_K562"].to_numpy(), atol=1e-12
+    )
