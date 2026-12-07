@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -13,8 +14,8 @@ from scipy.stats import pearsonr, spearmanr
 from torch.utils.data import DataLoader
 
 from helixa.data import BatchedCSRFragmentDataset, CSRDatasetBundle
-from helixa.encoding import ONEHOT_TABLE_CPU, codes_to_onehot
-from helixa.model import HelixaEnsemble
+from helixa.encoding import codes_to_onehot, get_onehot_table
+from helixa.model import HelixaEnsemble, HelixaNet
 from helixa.plot import plot_validation_scatter
 
 
@@ -37,9 +38,11 @@ def compute_regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[s
     yt = np.asarray(y_true, dtype=np.float64)
     yp = np.asarray(y_pred, dtype=np.float64)
     mask = np.isfinite(yt) & np.isfinite(yp)
-    yt = yt[mask]
-    yp = yp[mask]
-    if len(yt) == 0:
+    if not bool(np.all(mask)):
+        yt = yt[mask]
+        yp = yp[mask]
+    n = len(yt)
+    if n == 0:
         return {
             "n": 0.0,
             "pearson_r": 0.0,
@@ -48,14 +51,32 @@ def compute_regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[s
             "r2": 0.0,
             "cal_slope": 0.0,
         }
-    r = _safe_pearson(yt, yp)
-    rho = _safe_spearman(yt, yp)
-    rmse = float(np.sqrt(np.mean((yt - yp) ** 2)))
-    ss_tot = float(np.sum((yt - yt.mean()) ** 2))
-    r2 = float(1.0 - np.sum((yt - yp) ** 2) / ss_tot) if ss_tot > 0.0 else 0.0
-    slope = float(np.polyfit(yp, yt, 1)[0]) if float(np.std(yp)) > 1e-12 else 0.0
+
+    dyt = yt - float(yt.mean())
+    dyp = yp - float(yp.mean())
+    err = yt - yp
+    ss_tot = float(np.dot(dyt, dyt))
+    ss_pred = float(np.dot(dyp, dyp))
+    cov_sum = float(np.dot(dyt, dyp))
+    sse = float(np.dot(err, err))
+
+    std_yt = math.sqrt(ss_tot / float(n))
+    std_yp = math.sqrt(ss_pred / float(n))
+
+    if n >= 2 and std_yt >= 1e-12 and std_yp >= 1e-12:
+        r_raw = cov_sum / math.sqrt(ss_tot * ss_pred)
+        r = float(min(1.0, max(-1.0, r_raw))) if math.isfinite(r_raw) else 0.0
+        rho_raw = float(spearmanr(yt, yp).statistic)
+        rho = rho_raw if math.isfinite(rho_raw) else 0.0
+    else:
+        r = 0.0
+        rho = 0.0
+
+    rmse = math.sqrt(sse / float(n))
+    r2 = (1.0 - sse / ss_tot) if ss_tot > 0.0 else 0.0
+    slope = (cov_sum / ss_pred) if (n >= 2 and std_yp > 1e-12) else 0.0
     return {
-        "n": float(len(yt)),
+        "n": float(n),
         "pearson_r": round(r, 5),
         "spearman_r": round(rho, 5),
         "rmse": round(rmse, 5),
@@ -91,6 +112,9 @@ def paired_cluster_bootstrap_pearson(
     syb = np.bincount(cids, weights=yt * pb, minlength=n_clusters)[keep]
     cnt = cnt[keep]
     k = int(cnt.shape[0])
+    stats = np.ascontiguousarray(
+        np.column_stack([cnt, sy, sy2, sa, sa2, sya, sb, sb2, syb]), dtype=np.float64
+    )
 
     def _r_from_sums(
         n_s: np.ndarray,
@@ -109,19 +133,36 @@ def paired_cluster_bootstrap_pearson(
     rng = np.random.default_rng(seed)
     deltas = np.empty(n_resamples, dtype=np.float64)
     chunk = 500
+    sub_chunk = 50
     for st in range(0, n_resamples, chunk):
         m = min(chunk, n_resamples - st)
         idx = rng.integers(0, k, size=(m, k))
-        n_b = cnt[idx].sum(axis=1)
-        y1 = sy[idx].sum(axis=1)
-        y2 = sy2[idx].sum(axis=1)
-        ra = _r_from_sums(
-            n_b, y1, y2, sa[idx].sum(axis=1), sa2[idx].sum(axis=1), sya[idx].sum(axis=1)
-        )
-        rb = _r_from_sums(
-            n_b, y1, y2, sb[idx].sum(axis=1), sb2[idx].sum(axis=1), syb[idx].sum(axis=1)
-        )
-        deltas[st : st + m] = ra - rb
+        if k > 64:
+            for s0 in range(0, m, sub_chunk):
+                s1 = min(s0 + sub_chunk, m)
+                sub_idx = idx[s0:s1]
+                sm = s1 - s0
+                row_off = (np.arange(sm, dtype=np.int64) * k)[:, None]
+                weights = (
+                    np.bincount((sub_idx + row_off).ravel(), minlength=sm * k)
+                    .reshape(sm, k)
+                    .astype(np.float64)
+                )
+                sums = weights @ stats
+                n_b = sums[:, 0]
+                y1 = sums[:, 1]
+                y2 = sums[:, 2]
+                ra = _r_from_sums(n_b, y1, y2, sums[:, 3], sums[:, 4], sums[:, 5])
+                rb = _r_from_sums(n_b, y1, y2, sums[:, 6], sums[:, 7], sums[:, 8])
+                deltas[st + s0 : st + s1] = ra - rb
+        else:
+            sums = stats[idx].sum(axis=1)
+            n_b = sums[:, 0]
+            y1 = sums[:, 1]
+            y2 = sums[:, 2]
+            ra = _r_from_sums(n_b, y1, y2, sums[:, 3], sums[:, 4], sums[:, 5])
+            rb = _r_from_sums(n_b, y1, y2, sums[:, 6], sums[:, 7], sums[:, 8])
+            deltas[st : st + m] = ra - rb
 
     ci_low, ci_high = np.quantile(deltas, [0.025, 0.975])
     se = float(np.std(deltas, ddof=1)) if n_resamples > 1 else 0.0
@@ -137,7 +178,35 @@ def paired_cluster_bootstrap_pearson(
     }
 
 
-@torch.no_grad()
+def _aggregate_by_feat_id(
+    feat_ids: np.ndarray, y_true: np.ndarray, y_pred: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute sorted-feat_id mean ``y_true``, mean ``y_pred``, and fragment counts via bincount."""
+    fids = np.asarray(feat_ids, dtype=np.int64)
+    if fids.size == 0:
+        return (
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.int64),
+        )
+    min_id = int(fids.min())
+    max_id = int(fids.max())
+    if min_id >= 0 and max_id < max(fids.size * 4, 65536):
+        counts = np.bincount(fids, minlength=max_id + 1)
+        keep = counts > 0
+        c_keep = counts[keep]
+        yt_mean = np.bincount(fids, weights=y_true, minlength=max_id + 1)[keep] / c_keep
+        yp_mean = np.bincount(fids, weights=y_pred, minlength=max_id + 1)[keep] / c_keep
+        return yt_mean, yp_mean, c_keep.astype(np.int64, copy=False)
+
+    _, inv = np.unique(fids, return_inverse=True)
+    counts = np.bincount(inv)
+    yt_mean = np.bincount(inv, weights=y_true) / counts
+    yp_mean = np.bincount(inv, weights=y_pred) / counts
+    return yt_mean, yp_mean, counts.astype(np.int64, copy=False)
+
+
+@torch.inference_mode()
 def predict_csr_ensemble(
     ensemble: HelixaEnsemble,
     bundle: CSRDatasetBundle,
@@ -145,6 +214,11 @@ def predict_csr_ensemble(
     num_workers: int = 4,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Predict calibrated ensemble mean and per-fold predictions over a ``CSRDatasetBundle``."""
+    k_models = len(ensemble.models)
+    n = len(bundle)
+    if n == 0:
+        return np.empty(0, dtype=np.float64), np.empty((k_models, 0), dtype=np.float64)
+
     ds = BatchedCSRFragmentDataset(
         bundle.seq_concat,
         bundle.offsets,
@@ -155,33 +229,40 @@ def predict_csr_ensemble(
         seed=0,
         seq_len=ensemble.seq_len,
         drop_last=False,
+        return_targets=False,
     )
     dev = ensemble.device
-    loader = DataLoader(
-        ds, batch_size=None, num_workers=num_workers, pin_memory=(dev.type == "cuda")
-    )
-    table = ONEHOT_TABLE_CPU.to(dev)
-    per_fold_parts: list[list[np.ndarray]] = [[] for _ in ensemble.models]
+    is_cuda = dev.type == "cuda"
+    loader = DataLoader(ds, batch_size=None, num_workers=num_workers, pin_memory=is_cuda)
+    table = get_onehot_table(dev)
 
+    for model in ensemble.models:
+        model.net.eval()
+
+    need_dinuc = any(m.net.use_dinuc_epistasis for m in ensemble.models)
+    y_stds = np.array([m.metadata.y_std for m in ensemble.models], dtype=np.float64)[:, None]
+    y_means = np.array([m.metadata.y_mean for m in ensemble.models], dtype=np.float64)[:, None]
+    cal_as = np.array([m.metadata.cal_a for m in ensemble.models], dtype=np.float64)[:, None]
+    cal_bs = np.array([m.metadata.cal_b for m in ensemble.models], dtype=np.float64)[:, None]
+
+    fold_preds = np.empty((k_models, n), dtype=np.float64)
+    pos = 0
     for codes_cpu, _ in loader:
+        bsz = int(codes_cpu.shape[0])
         x = codes_to_onehot(codes_cpu.to(dev, non_blocking=True), table)
-        for m_idx, model in enumerate(ensemble.models):
-            model.net.eval()
-            if model.use_amp and dev.type == "cuda":
+        pre = HelixaNet._precompute_inputs(x, use_dinuc=need_dinuc)
+        raw_parts: list[torch.Tensor] = []
+        for model in ensemble.models:
+            if model.use_amp and is_cuda:
                 with torch.amp.autocast("cuda", dtype=model.amp_dtype, enabled=True):
-                    raw = model.net(x)
+                    raw = model.net._forward_precomputed(x, pre)
             else:
-                raw = model.net(x)
-            cal = model.calibrate(raw.float().cpu().numpy())
-            per_fold_parts[m_idx].append(cal)
+                raw = model.net._forward_precomputed(x, pre)
+            raw_parts.append(raw.float())
+        raw_batch = torch.stack(raw_parts, dim=0).cpu().numpy().astype(np.float64)
+        fold_preds[:, pos : pos + bsz] = cal_as * (raw_batch * y_stds + y_means) + cal_bs
+        pos += bsz
 
-    fold_preds = np.stack(
-        [
-            np.concatenate(parts, axis=0) if parts else np.empty(0, dtype=np.float64)
-            for parts in per_fold_parts
-        ],
-        axis=0,
-    )
     mean_preds = fold_preds.mean(axis=0)
     return mean_preds, fold_preds
 
@@ -238,7 +319,12 @@ def evaluate_test_fold(
         pred_df["sense"] = test_data.sense
     if test_data.feat_type is not None:
         pred_df["feat_type"] = test_data.feat_type
-    pred_df.to_csv(out_dir / "predictions.tsv.gz", sep="\t", index=False, compression="gzip")
+    pred_df.to_csv(
+        out_dir / "predictions.tsv.gz",
+        sep="\t",
+        index=False,
+        compression={"method": "gzip", "compresslevel": 1},
+    )
 
     plot_validation_scatter(
         y_true,
@@ -249,17 +335,11 @@ def evaluate_test_fold(
     )
 
     if test_data.feat_ids is not None:
-        agg = (
-            pd.DataFrame({"feat_id": test_data.feat_ids, "y_true": y_true, "y_pred": y_pred})
-            .groupby("feat_id", as_index=False)
-            .agg(y_true=("y_true", "mean"), y_pred=("y_pred", "mean"), n_frags=("y_true", "size"))
-        )
-        metrics["feature_all"] = compute_regression_metrics(
-            agg["y_true"].to_numpy(), agg["y_pred"].to_numpy()
-        )
+        agg_yt, agg_yp, _ = _aggregate_by_feat_id(test_data.feat_ids, y_true, y_pred)
+        metrics["feature_all"] = compute_regression_metrics(agg_yt, agg_yp)
         plot_validation_scatter(
-            agg["y_true"].to_numpy(),
-            agg["y_pred"].to_numpy(),
+            agg_yt,
+            agg_yp,
             metrics["feature_all"],
             f"Helixa ({ensemble.cell_type}) — Feature-Aggregated Test Evaluation",
             out_dir / "feature_scatter.png",
@@ -268,27 +348,17 @@ def evaluate_test_fold(
         if test_data.sense is not None and test_data.feat_type is not None:
             prom_mask = (test_data.sense == 1) & (test_data.feat_type == 0)
             if np.any(prom_mask):
-                p_agg = (
-                    pd.DataFrame(
-                        {
-                            "feat_id": test_data.feat_ids[prom_mask],
-                            "y_true": y_true[prom_mask],
-                            "y_pred": y_pred[prom_mask],
-                        }
-                    )
-                    .groupby("feat_id", as_index=False)
-                    .agg(
-                        y_true=("y_true", "mean"),
-                        y_pred=("y_pred", "mean"),
-                        n_frags=("y_true", "size"),
-                    )
+                p_yt, p_yp, p_cnt = _aggregate_by_feat_id(
+                    test_data.feat_ids[prom_mask], y_true[prom_mask], y_pred[prom_mask]
                 )
-                p5 = p_agg[p_agg["n_frags"] >= 5]
-                chosen = p5 if len(p5) >= 2 else p_agg
-                min_frags = 5 if len(p5) >= 2 else 1
-                pm = compute_regression_metrics(
-                    chosen["y_true"].to_numpy(), chosen["y_pred"].to_numpy()
-                )
+                p5_mask = p_cnt >= 5
+                if int(p5_mask.sum()) >= 2:
+                    chosen_yt, chosen_yp = p_yt[p5_mask], p_yp[p5_mask]
+                    min_frags = 5
+                else:
+                    chosen_yt, chosen_yp = p_yt, p_yp
+                    min_frags = 1
+                pm = compute_regression_metrics(chosen_yt, chosen_yp)
                 pm["min_frags_per_promoter"] = float(min_frags)
                 metrics["promoter_sense"] = pm
 

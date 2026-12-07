@@ -321,3 +321,170 @@ def test_train_kfold_zero_copy_index_views_parity(tmp_path: Path) -> None:
     )
     assert s_view["val_metrics"] == s_sub["val_metrics"]
     assert np.allclose(p_view, p_sub, atol=1e-6)
+
+
+def test_compute_regression_metrics_edge_cases_and_parity() -> None:
+    from scipy.stats import pearsonr, spearmanr
+
+    # Empty and single-element edge cases
+    m0 = compute_regression_metrics(np.array([]), np.array([]))
+    assert m0 == {
+        "n": 0.0,
+        "pearson_r": 0.0,
+        "spearman_r": 0.0,
+        "rmse": 0.0,
+        "r2": 0.0,
+        "cal_slope": 0.0,
+    }
+    m1 = compute_regression_metrics(np.array([2.5]), np.array([1.5]))
+    assert m1 == {
+        "n": 1.0,
+        "pearson_r": 0.0,
+        "spearman_r": 0.0,
+        "rmse": 1.0,
+        "r2": 0.0,
+        "cal_slope": 0.0,
+    }
+
+    # Constant y_true edge case
+    mc = compute_regression_metrics(np.full(20, 3.0), np.linspace(0.0, 1.0, 20))
+    assert mc["pearson_r"] == 0.0 and mc["spearman_r"] == 0.0 and mc["r2"] == 0.0
+
+    # Random with NaN/inf and all-finite parity against scipy/polyfit
+    rng = np.random.default_rng(123)
+    for add_nan in (False, True):
+        yt = rng.normal(2.0, 1.5, size=2000)
+        yp = 0.85 * yt + rng.normal(0.1, 0.4, size=2000)
+        if add_nan:
+            yt[5] = np.nan
+            yp[12] = np.inf
+        got = compute_regression_metrics(yt, yp)
+        mask = np.isfinite(yt) & np.isfinite(yp)
+        yt_f, yp_f = yt[mask], yp[mask]
+        assert got["n"] == float(len(yt_f))
+        assert got["pearson_r"] == round(float(pearsonr(yt_f, yp_f)[0]), 5)
+        assert got["spearman_r"] == round(float(spearmanr(yt_f, yp_f).statistic), 5)
+        assert got["rmse"] == round(float(np.sqrt(np.mean((yt_f - yp_f) ** 2))), 5)
+        ss_tot = float(np.sum((yt_f - yt_f.mean()) ** 2))
+        assert got["r2"] == round(float(1.0 - np.sum((yt_f - yp_f) ** 2) / ss_tot), 5)
+        assert got["cal_slope"] == round(float(np.polyfit(yp_f, yt_f, 1)[0]), 4)
+
+
+def test_paired_cluster_bootstrap_large_k_and_small_k_parity() -> None:
+    def _ref_boot(
+        y_true: np.ndarray,
+        pred_a: np.ndarray,
+        pred_b: np.ndarray,
+        cids: np.ndarray,
+        n_resamples: int,
+        seed: int,
+    ) -> dict[str, float | int]:
+        n_c = int(cids.max()) + 1
+        cnt = np.bincount(cids, minlength=n_c).astype(np.float64)
+        keep = cnt > 0
+        sy = np.bincount(cids, weights=y_true, minlength=n_c)[keep]
+        sy2 = np.bincount(cids, weights=y_true * y_true, minlength=n_c)[keep]
+        sa = np.bincount(cids, weights=pred_a, minlength=n_c)[keep]
+        sa2 = np.bincount(cids, weights=pred_a * pred_a, minlength=n_c)[keep]
+        sya = np.bincount(cids, weights=y_true * pred_a, minlength=n_c)[keep]
+        sb = np.bincount(cids, weights=pred_b, minlength=n_c)[keep]
+        sb2 = np.bincount(cids, weights=pred_b * pred_b, minlength=n_c)[keep]
+        syb = np.bincount(cids, weights=y_true * pred_b, minlength=n_c)[keep]
+        cnt = cnt[keep]
+        k = int(cnt.shape[0])
+
+        def _r(n_s, y1, y2, p1, p2, yp_s):
+            cov = yp_s - (y1 * p1) / n_s
+            vy = np.maximum(y2 - (y1 * y1) / n_s, 1e-12)
+            vp = np.maximum(p2 - (p1 * p1) / n_s, 1e-12)
+            return cov / np.sqrt(vy * vp)
+
+        rng = np.random.default_rng(seed)
+        deltas = np.empty(n_resamples, dtype=np.float64)
+        for st in range(0, n_resamples, 500):
+            m = min(500, n_resamples - st)
+            idx = rng.integers(0, k, size=(m, k))
+            nb = cnt[idx].sum(axis=1)
+            y1, y2 = sy[idx].sum(axis=1), sy2[idx].sum(axis=1)
+            ra = _r(nb, y1, y2, sa[idx].sum(axis=1), sa2[idx].sum(axis=1), sya[idx].sum(axis=1))
+            rb = _r(nb, y1, y2, sb[idx].sum(axis=1), sb2[idx].sum(axis=1), syb[idx].sum(axis=1))
+            deltas[st : st + m] = ra - rb
+        ci_l, ci_h = np.quantile(deltas, [0.025, 0.975])
+        se = float(np.std(deltas, ddof=1))
+        p2 = min(1.0, float(2.0 * min(np.mean(deltas <= 0.0), np.mean(deltas >= 0.0))))
+        return {
+            "n_clusters": k,
+            "n_resamples": n_resamples,
+            "se": round(se, 5),
+            "ci_95_low": round(float(ci_l), 5),
+            "ci_95_high": round(float(ci_h), 5),
+            "p_two_sided": round(p2, 5),
+        }
+
+    rng = np.random.default_rng(7)
+    for k in (20, 120):
+        cids = np.repeat(np.arange(k, dtype=np.int64), 5)
+        y = rng.normal(0.0, 2.0, size=len(cids))
+        pa = y + rng.normal(0.0, 0.4, size=len(cids))
+        pb = y + rng.normal(0.0, 1.1, size=len(cids))
+        got = paired_cluster_bootstrap_pearson(y, pa, pb, cids, n_resamples=600, seed=42)
+        exp = _ref_boot(y, pa, pb, cids, n_resamples=600, seed=42)
+        for key in ("n_clusters", "n_resamples", "se", "ci_95_low", "ci_95_high", "p_two_sided"):
+            assert got[key] == exp[key], f"Mismatch for k={k} key={key}: {got[key]} vs {exp[key]}"
+
+
+def test_evaluate_test_fold_sparse_and_negative_feat_ids_and_gzip(tmp_path: Path) -> None:
+    from helixa.data import CSRDatasetBundle
+    from helixa.eval import _aggregate_by_feat_id, predict_csr_ensemble
+
+    # Verify _aggregate_by_feat_id on dense, sparse, and negative IDs vs pandas groupby
+    for fids in (
+        np.array([0, 2, 0, 1, 2, 2], dtype=np.int32),
+        np.array([-5, 10_000_000, -5, 42, 10_000_000], dtype=np.int64),
+    ):
+        yt = np.linspace(1.0, 5.0, len(fids))
+        yp = yt * 0.9 + 0.2
+        got_yt, got_yp, got_cnt = _aggregate_by_feat_id(fids, yt, yp)
+        ref = (
+            pd.DataFrame({"feat_id": fids, "y_true": yt, "y_pred": yp})
+            .groupby("feat_id", as_index=False)
+            .agg(y_true=("y_true", "mean"), y_pred=("y_pred", "mean"), n_frags=("y_true", "size"))
+        )
+        assert np.allclose(got_yt, ref["y_true"].to_numpy(), atol=1e-12)
+        assert np.allclose(got_yp, ref["y_pred"].to_numpy(), atol=1e-12)
+        assert np.array_equal(got_cnt, ref["n_frags"].to_numpy())
+
+    # Empty bundle must work cleanly in predict_csr_ensemble
+    arch = _tiny_arch()
+    tcfg = TrainConfig(
+        epochs=1,
+        batch_size=8,
+        eval_batch_size=8,
+        num_workers=0,
+        bn_resync_batches=1,
+        final_bn_batches=1,
+    )
+    tsv = _synth_tsv(tmp_path / "d.tsv", n=16, seed=3)
+    b = load_tsv_dataset(
+        tsv,
+        seq_len=arch.seq_len,
+        feat_col="FEAT",
+        sense_col="FEATsense",
+        feat_type_col="FEATtype",
+    )
+    out_m = tmp_path / "m"
+    train_single_fold(b, b, out_m, fold=0, arch_cfg=arch, train_cfg=tcfg, device="cpu")
+    ens = HelixaEnsemble.from_pretrained(out_m, device="cpu")
+
+    empty_b = CSRDatasetBundle(
+        seq_concat=np.empty(0, dtype=np.uint8),
+        offsets=np.zeros(1, dtype=np.int64),
+        targets=np.empty(0, dtype=np.float32),
+    )
+    m_empty, f_empty = predict_csr_ensemble(ens, empty_b, batch_size=8, num_workers=0)
+    assert m_empty.shape == (0,) and f_empty.shape == (1, 0)
+
+    eval_out = tmp_path / "ev"
+    evaluate_test_fold(ens, b, eval_out, batch_size=8, num_workers=0)
+    reloaded = pd.read_csv(eval_out / "predictions.tsv.gz", sep="\t")
+    assert len(reloaded) == 16 and "y_pred" in reloaded.columns
