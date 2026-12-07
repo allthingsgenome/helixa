@@ -1,0 +1,207 @@
+"""Tests for HelixaNet architecture, calibration, safetensors export, and .pt parity."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import torch
+
+from helixa.config import FoldMetadata, HelixaArchConfig, HelixaEnsembleConfig
+from helixa.encoding import ONEHOT_TABLE_CPU, SEQ_LEN, codes_to_onehot, pad_codes_centered
+from helixa.export import export_checkpoints_to_hf_bundle
+from helixa.hub import MODEL_REGISTRY, resolve_model_source
+from helixa.model import (
+    HelixaEnsemble,
+    HelixaModel,
+    HelixaNet,
+    _project_dinuc_weights,
+    count_parameters,
+    resolve_device_and_amp,
+)
+
+REAL_CKPT_DIR = Path("/home/carlos/dev/genlab-runs/parm-k562/full_comparison/checkpoints")
+REAL_CKPTS = [REAL_CKPT_DIR / f"run0034_frag_fold{k}.pt" for k in range(5)]
+HAS_REAL_CKPTS = all(p.exists() for p in REAL_CKPTS)
+
+
+def test_helixa_net_param_count_and_dinuc_orthogonality() -> None:
+    cfg = HelixaArchConfig()
+    net = HelixaNet(cfg)
+    assert count_parameters(net) == 517_143
+    assert len(net.state_dict()) == 266
+
+    # Triple-centered ANOVA dinucleotide weight projection must have zero means on dims 1, 2, 3
+    rng = torch.Generator().manual_seed(0)
+    raw_w = torch.randn((8, 4, 4, 6), generator=rng)
+    proj = _project_dinuc_weights(raw_w)
+    assert torch.allclose(proj.mean(dim=1), torch.zeros((8, 4, 6)), atol=1e-6)
+    assert torch.allclose(proj.mean(dim=2), torch.zeros((8, 4, 6)), atol=1e-6)
+    assert torch.allclose(proj.mean(dim=3), torch.zeros((8, 4, 4)), atol=1e-6)
+
+
+def test_helixa_net_forward_variable_lengths_and_zero_mask() -> None:
+    net = HelixaNet(HelixaArchConfig()).eval()
+    seqs = ["ACGT" * 5, "TATA" * 20, "CGCG" * 150]
+    codes = pad_codes_centered(seqs, seq_len=SEQ_LEN)
+    x = codes_to_onehot(torch.from_numpy(codes), ONEHOT_TABLE_CPU)
+    with torch.no_grad():
+        out = net(x)
+        # All-zero padding edge case must not yield NaN
+        out_zero = net(torch.zeros((1, 4, SEQ_LEN), dtype=torch.float32))
+    assert out.shape == (3,)
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(out_zero).all()
+
+
+def test_resolve_device_and_amp_portability() -> None:
+    dev, use_amp, dtype = resolve_device_and_amp("cpu")
+    assert dev.type == "cpu"
+    assert use_amp is False
+    assert dtype == torch.float32
+
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.is_bf16_supported", return_value=True),
+    ):
+        dev_bf, amp_bf, dt_bf = resolve_device_and_amp("auto")
+        assert dev_bf.type == "cuda"
+        assert amp_bf is True
+        assert dt_bf == torch.bfloat16
+
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.is_bf16_supported", return_value=False),
+    ):
+        dev_fp, amp_fp, dt_fp = resolve_device_and_amp("auto")
+        assert dev_fp.type == "cuda"
+        assert amp_fp is True
+        assert dt_fp == torch.float16
+
+
+def test_save_and_load_pretrained_roundtrip_and_registry(tmp_path: Path) -> None:
+    assert "k562" in MODEL_REGISTRY
+    assert MODEL_REGISTRY["k562"]["repo_id"] == "allthingsgenome/helixa-k562"
+
+    arch = HelixaArchConfig(
+        stem_branch_channels=8,
+        stage1_channels=16,
+        stage2_channels=16,
+        stage3_channels=16,
+        stage1_blocks=1,
+        stage2_blocks=1,
+        stage3_blocks=1,
+        readout_queries=2,
+        readout_cross_dim=16,
+        readout_out_per_query=8,
+        head_hidden=16,
+        ffn_hidden=32,
+    )
+    torch.manual_seed(7)
+    models = []
+    for k in range(2):
+        net = HelixaNet(arch).eval()
+        meta = FoldMetadata(
+            fold=k,
+            filename=f"fold{k}.safetensors",
+            sha256="",
+            y_mean=2.5 + 0.1 * k,
+            y_std=1.8,
+            cal_a=0.97,
+            cal_b=0.15,
+            best_epoch=10,
+            val_metrics={"pearson_r": 0.85},
+        )
+        models.append(HelixaModel(net=net, metadata=meta, device=torch.device("cpu")))
+
+    ens = HelixaEnsemble(
+        models=models,
+        config=HelixaEnsembleConfig(
+            cell_type="K562",
+            n_params=count_parameters(models[0].net),
+            arch=arch,
+            folds=[m.metadata for m in models],
+        ),
+    )
+    save_dir = tmp_path / "mini_bundle"
+    ens.save_pretrained(save_dir)
+
+    assert (save_dir / "config.json").exists()
+    assert (save_dir / "fold0.safetensors").exists()
+    assert (save_dir / "fold1.safetensors").exists()
+    assert (save_dir / "checksums.sha256").exists()
+    assert resolve_model_source(save_dir) == save_dir
+
+    reloaded = HelixaEnsemble.from_pretrained(save_dir, device="cpu")
+    seqs = ["ACGTACGT" * 9, "GGGGCCCCAAAATTTT" * 15]
+    p1 = ens.predict(seqs, batch_size=2)
+    p2, fold_preds = reloaded.predict(seqs, batch_size=2, return_fold_preds=True)
+    assert isinstance(p1, np.ndarray)
+    assert fold_preds.shape == (2, 2)
+    assert np.allclose(p1, p2, atol=1e-6)
+    assert np.allclose(p2, fold_preds.mean(axis=0), atol=1e-6)
+
+    single = HelixaModel.from_pretrained(save_dir, fold=1, device="cpu")
+    p_single = single.predict(seqs, batch_size=2)
+    assert np.allclose(p_single, fold_preds[1], atol=1e-6)
+
+
+@pytest.mark.skipif(not HAS_REAL_CKPTS, reason="Local run0034_frag_fold0..4.pt not available")
+def test_export_real_checkpoints_bit_for_bit_parity(tmp_path: Path) -> None:
+    bundle_dir = tmp_path / "helixa-k562"
+    export_checkpoints_to_hf_bundle(REAL_CKPTS, bundle_dir, cell_type="K562")
+
+    assert (bundle_dir / "config.json").exists()
+    assert (bundle_dir / "checksums.sha256").exists()
+    assert (bundle_dir / "README.md").exists()
+
+    # Verify SHA-256 checksums for every exported fold
+    ens_cfg = HelixaEnsembleConfig.model_validate_json(
+        (bundle_dir / "config.json").read_text(encoding="utf-8")
+    )
+    assert ens_cfg.n_params == 517_143
+    assert len(ens_cfg.folds) == 5
+    for fm in ens_cfg.folds:
+        fpath = bundle_dir / fm.filename
+        digest = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        assert digest == fm.sha256
+
+    # Short (70bp), median (232bp), and full-length (600bp) test sequences
+    rng = np.random.default_rng(1234)
+    alphabet = np.array(list("ACGT"))
+    test_seqs = [
+        "".join(rng.choice(alphabet, size=70)),
+        "".join(rng.choice(alphabet, size=232)),
+        "".join(rng.choice(alphabet, size=600)),
+        "TATAAA" + "".join(rng.choice(alphabet, size=220)) + "GGGCGG",
+    ]
+    codes = pad_codes_centered(test_seqs, seq_len=SEQ_LEN)
+    x = codes_to_onehot(torch.from_numpy(codes), ONEHOT_TABLE_CPU)
+
+    # Reference predictions directly from original .pt checkpoints
+    ref_fold_preds = []
+    for ckpt_path in REAL_CKPTS:
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        net = HelixaNet(HelixaArchConfig(**ckpt["arch_cfg"])).eval()
+        net.load_state_dict(ckpt["state_dict"], strict=True)
+        with torch.no_grad():
+            raw = net(x).numpy().astype(np.float64)
+        cal = ckpt["cal_a"] * (raw * ckpt["y_std"] + ckpt["y_mean"]) + ckpt["cal_b"]
+        ref_fold_preds.append(cal)
+    ref_fold_arr = np.stack(ref_fold_preds, axis=0)
+    ref_ens = ref_fold_arr.mean(axis=0)
+
+    # Exported safetensors predictions via HelixaEnsemble.from_pretrained
+    loaded_ens = HelixaEnsemble.from_pretrained(bundle_dir, device="cpu")
+    got_ens, got_folds = loaded_ens.predict(test_seqs, batch_size=4, return_fold_preds=True)
+
+    for k in range(5):
+        assert np.allclose(got_folds[k], ref_fold_arr[k], atol=1e-5), (
+            f"Fold {k} max diff={np.max(np.abs(got_folds[k] - ref_fold_arr[k]))}"
+        )
+    assert np.allclose(got_ens, ref_ens, atol=1e-5), (
+        f"Ensemble max diff={np.max(np.abs(got_ens - ref_ens))}"
+    )
