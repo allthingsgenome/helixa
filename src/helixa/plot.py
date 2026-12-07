@@ -4,17 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import matplotlib
-
-matplotlib.use("Agg")
-
-import matplotlib.colors as mcolors
-import matplotlib.pyplot as plt
 import numpy as np
 
-from helixa.ism import ISMResult, load_ism_dir
+if TYPE_CHECKING:
+    from helixa.ism import ISMResult
 
 # Helixa brand palette (consistent with logo & GenLab visual family)
 NAVY = "#11223A"
@@ -31,9 +26,61 @@ BASE_COLORS = {
     "T": "#DC2626",
 }
 
+_MPL_READY = False
+_HELIXA_DIV_CMAP: Any = None
 
-def _diverging_cmap() -> mcolors.LinearSegmentedColormap:
-    return mcolors.LinearSegmentedColormap.from_list("helixa_div", [TEAL, "#F8FAFC", CORAL], N=256)
+
+def _get_mpl() -> tuple[Any, Any, Any, Any]:
+    """Lazily initialize Agg matplotlib backend and return core plotting primitives."""
+    global _MPL_READY
+    import matplotlib
+
+    if not _MPL_READY:
+        matplotlib.use("Agg")
+        _MPL_READY = True
+
+    import matplotlib.colors as mcolors
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import PolyCollection
+    from matplotlib.font_manager import FontProperties
+
+    return plt, mcolors, PolyCollection, FontProperties
+
+
+def _diverging_cmap() -> Any:
+    global _HELIXA_DIV_CMAP
+    if _HELIXA_DIV_CMAP is None:
+        _, mcolors, _, _ = _get_mpl()
+        _HELIXA_DIV_CMAP = mcolors.LinearSegmentedColormap.from_list(
+            "helixa_div", [TEAL, "#F8FAFC", CORAL], N=256
+        )
+    return _HELIXA_DIV_CMAP
+
+
+def _bar_poly_collection(
+    poly_cls: Any, xs: np.ndarray, ys: np.ndarray, color: str, label: str
+) -> Any:
+    if xs.size > 0:
+        half_w = 0.45
+        verts = np.empty((xs.size, 4, 2), dtype=np.float64)
+        verts[:, 0, 0] = xs - half_w
+        verts[:, 0, 1] = 0.0
+        verts[:, 1, 0] = xs + half_w
+        verts[:, 1, 1] = 0.0
+        verts[:, 2, 0] = xs + half_w
+        verts[:, 2, 1] = ys
+        verts[:, 3, 0] = xs - half_w
+        verts[:, 3, 1] = ys
+        poly_verts: Any = verts
+    else:
+        poly_verts = []
+    return poly_cls(
+        poly_verts,
+        facecolors=color,
+        edgecolors="none",
+        alpha=0.88,
+        label=label,
+    )
 
 
 def plot_ism(
@@ -44,20 +91,24 @@ def plot_ism(
     fmt: str = "pdf",
 ) -> Path:
     """Render a 3-panel publication ISM figure (importance + motifs, base track, 4xL heatmap)."""
-    if isinstance(ism_dir_or_result, ISMResult):
-        res = ism_dir_or_result
-        default_out = Path(f"ism_{res.safe_id}.{fmt}")
-    else:
+    if isinstance(ism_dir_or_result, (str, Path)):
+        from helixa.ism import load_ism_dir
+
         sdir = Path(ism_dir_or_result)
         res = load_ism_dir(sdir)
         default_out = sdir / f"ism_{res.safe_id}.{fmt}"
+    else:
+        res = ism_dir_or_result
+        default_out = Path(f"ism_{res.safe_id}.{fmt}")
 
     out_p = Path(output_path) if output_path is not None else default_out
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
+    plt, _, PolyCollection, FontProperties = _get_mpl()
+
     seq = res.sequence
     seq_len = len(seq)
-    x = np.arange(seq_len)
+    x = np.arange(seq_len, dtype=np.float64)
     imp = res.importance
     deltas = res.delta_matrix
 
@@ -74,10 +125,14 @@ def plot_ism(
     # ---- Panel 1: Nucleotide importance profile + top TF motif spans ----
     ax0 = axes[0]
     ax0.set_facecolor("white")
-    pos_vals = np.maximum(imp, 0.0)
-    neg_vals = np.minimum(imp, 0.0)
-    ax0.bar(x, pos_vals, width=0.9, color=TEAL, alpha=0.88, edgecolor="none", label="Activator")
-    ax0.bar(x, neg_vals, width=0.9, color=CORAL, alpha=0.88, edgecolor="none", label="Repressor")
+    pos_mask = imp > 0.0
+    neg_mask = imp < 0.0
+    ax0.add_collection(
+        _bar_poly_collection(PolyCollection, x[pos_mask], imp[pos_mask], TEAL, "Activator")
+    )
+    ax0.add_collection(
+        _bar_poly_collection(PolyCollection, x[neg_mask], imp[neg_mask], CORAL, "Repressor")
+    )
     ax0.axhline(0.0, color=NAVY, linewidth=0.8, alpha=0.7)
 
     max_abs_imp = max(float(np.max(np.abs(imp))) if seq_len > 0 else 0.1, 1e-3)
@@ -91,12 +146,12 @@ def plot_ism(
         placed_neg: list[tuple[float, float, int]] = []
         min_dx = max(seq_len * 0.10, 8.0)
 
-        for _, hit in top_hits.iterrows():
-            st = int(hit["start"])
-            en = int(hit["end"])
-            eff = float(hit["ism_effect"])
-            strand = str(hit["strand"])
-            label_name = str(hit["alt_name"])
+        for hit in top_hits.itertuples(index=False):
+            st = int(hit.start)
+            en = int(hit.end)
+            eff = float(hit.ism_effect)
+            strand = str(hit.strand)
+            label_name = str(hit.alt_name)
             span_color = TEAL_BRIGHT if eff >= 0.0 else CORAL
             ax0.axvspan(st - 0.5, en - 0.5, color=span_color, alpha=0.14, zorder=0)
             cx = 0.5 * (st + en - 1)
@@ -177,6 +232,7 @@ def plot_ism(
         draw_positions = sorted(np.argsort(np.abs(imp))[-top_n:].tolist())
         base_fs = 6.5
 
+    base_fp = FontProperties(family="monospace", weight="bold", size=base_fs)
     for pos in draw_positions:
         b = seq[pos]
         val = float(imp[pos])
@@ -186,9 +242,7 @@ def plot_ism(
             b,
             ha="center",
             va="bottom" if val >= 0.0 else "top",
-            fontsize=base_fs,
-            fontweight="bold",
-            fontfamily="monospace",
+            fontproperties=base_fp,
             color=BASE_COLORS.get(b, SLATE_TEXT),
         )
 
@@ -232,6 +286,7 @@ def plot_training_curves(
     """Plot per-epoch training loss and validation Pearson r / RMSE."""
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
+    plt, _, _, _ = _get_mpl()
     epochs = [int(h["epoch"]) for h in history]
     train_loss = [float(h["train_loss"]) for h in history]
     val_r = [float(h.get("val_pearson_r", float("nan"))) for h in history]
@@ -279,6 +334,7 @@ def plot_validation_scatter(
     """Render a density/hexbin scatter plot of observed vs. predicted promoter activity."""
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
+    plt, _, _, _ = _get_mpl()
 
     yt = np.asarray(y_true, dtype=np.float64)
     yp = np.asarray(y_pred, dtype=np.float64)

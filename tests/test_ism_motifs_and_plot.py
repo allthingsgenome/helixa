@@ -423,3 +423,58 @@ def test_vectorized_ism_and_superbatch_fasta_parity(tmp_path: Path) -> None:
         reloaded = load_ism_dir(out_dir / res.safe_id)
         assert np.array_equal(reloaded.delta_matrix, res.delta_matrix)
         assert np.array_equal(reloaded.importance, res.importance)
+
+
+def test_plot_ism_empty_pos_neg_masks(tmp_path: Path) -> None:
+    from helixa.ism import ISMResult
+
+    empty_hits = pd.DataFrame(
+        columns=[
+            "motif",
+            "alt_name",
+            "start",
+            "end",
+            "strand",
+            "matched_seq",
+            "pwm_score",
+            "pwm_rel_score",
+            "ism_effect",
+            "role",
+        ]
+    )
+    seq_short = "ACGT" * 20
+    seq_600 = "ACGT" * 150
+    cases = [
+        ("all_pos", seq_short, np.linspace(0.05, 0.5, len(seq_short))),
+        ("all_neg", seq_short, np.linspace(-0.5, -0.05, len(seq_short))),
+        ("all_zero", seq_short, np.zeros(len(seq_short), dtype=np.float64)),
+        ("mixed_600", seq_600, np.sin(np.linspace(0.0, 12.0, len(seq_600))) * 0.4),
+    ]
+    for name, seq, imp in cases:
+        dm = np.zeros((len(seq), 4), dtype=np.float64)
+        dm[:, 0] = -imp
+        res = ISMResult(
+            header=f"prom_{name}",
+            safe_id=f"prom_{name}",
+            sequence=seq,
+            ref_activity=2.1,
+            delta_matrix=dm,
+            importance=imp,
+            motif_hits=empty_hits,
+        )
+        p_png = plot_ism(res, tmp_path / f"{name}.png", dpi=100)
+        assert p_png.exists() and p_png.stat().st_size > 1000
+    p_pdf = plot_ism(
+        ISMResult(
+            header="prom_600",
+            safe_id="prom_600",
+            sequence=seq_600,
+            ref_activity=2.1,
+            delta_matrix=np.zeros((len(seq_600), 4), dtype=np.float64),
+            importance=np.sin(np.linspace(0.0, 12.0, len(seq_600))) * 0.4,
+            motif_hits=empty_hits,
+        ),
+        tmp_path / "mixed_600.pdf",
+        dpi=100,
+    )
+    assert p_pdf.exists() and p_pdf.stat().st_size > 1000

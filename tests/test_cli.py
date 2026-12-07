@@ -311,3 +311,105 @@ def test_cli_train_smoke(tmp_path: Path) -> None:
     assert res_split.exit_code == 0, res_split.output
     assert (out_split / "fold0.safetensors").exists()
     assert not (out_split / "fold1.safetensors").exists()
+
+
+def test_cli_and_package_lazy_imports() -> None:
+    import subprocess
+    import sys
+
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    heavy = ("torch", "matplotlib", "pandas", "scipy", "h5py", "huggingface_hub")
+
+    # 1) Importing helixa and helixa.cli must not load heavy scientific stacks
+    code_lazy = (
+        "import sys, helixa, helixa.cli, helixa.config; "
+        f"loaded = [m for m in {heavy!r} if m in sys.modules]; "
+        "assert not loaded, f'Unexpected eager imports: {loaded}'; "
+        "assert helixa.__version__ and helixa.SEQ_LEN == 600; "
+        "assert set(helixa.__all__).issubset(set(dir(helixa))); "
+        "loaded2 = [m for m in ('torch', 'matplotlib') if m in sys.modules]; "
+        "assert not loaded2, f'Unexpected imports after constants: {loaded2}'"
+    )
+    res1 = subprocess.run(
+        [sys.executable, "-c", code_lazy],
+        env={"PYTHONPATH": src_dir, "PATH": "", "MPLCONFIGDIR": "/tmp/helixa_mpl_cache"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res1.returncode == 0, res1.stderr
+
+    # 2) Every symbol in helixa.__all__ resolves cleanly and invalid attr raises AttributeError
+    code_all = (
+        "import helixa\n"
+        "for name in helixa.__all__:\n"
+        "    assert getattr(helixa, name) is not None\n"
+        "try:\n"
+        "    getattr(helixa, '_nonexistent_symbol_xyz')\n"
+        "    raise AssertionError('Expected AttributeError')\n"
+        "except AttributeError:\n"
+        "    pass\n"
+    )
+    res2 = subprocess.run(
+        [sys.executable, "-c", code_all],
+        env={"PYTHONPATH": src_dir, "PATH": "", "MPLCONFIGDIR": "/tmp/helixa_mpl_cache"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res2.returncode == 0, res2.stderr
+
+
+def test_cli_models_inspect_dir_and_pt_no_weight_load(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    import sys
+
+    bundle = _create_mini_bundle(tmp_path / "mini_bundle")
+    expected_dir_json = HelixaEnsemble.from_pretrained(bundle, device="cpu").config.model_dump_json(
+        indent=2
+    )
+
+    # Bundle directory --inspect matches exactly AND does not import torch/safetensors
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    code_inspect = (
+        "import sys; from typer.testing import CliRunner; from helixa.cli import app; "
+        f"r = CliRunner().invoke(app, ['models', '--inspect', {str(bundle)!r}]); "
+        "assert r.exit_code == 0, r.output; "
+        "assert 'torch' not in sys.modules and 'safetensors' not in sys.modules; "
+        "print(r.output, end='')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code_inspect],
+        env={"PYTHONPATH": src_dir, "PATH": "", "MPLCONFIGDIR": "/tmp/helixa_mpl_cache"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == json.loads(expected_dir_json)
+
+    # Single .pt file --inspect matches HelixaEnsemble.from_pretrained(pt) config bit-for-bit
+    ens = HelixaEnsemble.from_pretrained(bundle, device="cpu")
+    pt_path = tmp_path / "fold0.pt"
+    torch.save(
+        {
+            "fold": 0,
+            "cell_type": "K562",
+            "arch_cfg": ens.config.arch.model_dump(),
+            "state_dict": ens.models[0].net.state_dict(),
+            "y_mean": 2.0,
+            "y_std": 1.0,
+            "cal_a": 1.0,
+            "cal_b": 0.0,
+            "best_epoch": 4,
+            "val_metrics": {"pearson_r": 0.88},
+        },
+        pt_path,
+    )
+    expected_pt_json = HelixaEnsemble.from_pretrained(pt_path, device="cpu").config.model_dump_json(
+        indent=2
+    )
+    res_pt = runner.invoke(app, ["models", "--inspect", str(pt_path)])
+    assert res_pt.exit_code == 0, res_pt.output
+    assert json.loads(res_pt.output) == json.loads(expected_pt_json)

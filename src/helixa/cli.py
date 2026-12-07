@@ -5,23 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated, Literal
 
-import numpy as np
-import torch
 import typer
 from rich.console import Console
 from rich.table import Table
 
-from helixa.config import HelixaArchConfig
-from helixa.data import load_dataset, subset_bundle
-from helixa.eval import evaluate_test_fold
-from helixa.export import export_checkpoints_to_hf_bundle
-from helixa.hub import list_registered_models
-from helixa.ism import run_mutagenesis_fasta
-from helixa.model import HelixaEnsemble, resolve_device_and_amp
-from helixa.motifs import fetch_jaspar_human_core, load_motifs
-from helixa.plot import plot_ism
-from helixa.predict import predict_fasta, score_variants
-from helixa.train import TrainConfig, train_kfold, train_single_fold
 from helixa.version import __version__
 
 app = typer.Typer(
@@ -130,9 +117,14 @@ def predict(
     num_workers: Annotated[int, typer.Option("--num-workers")] = 0,
 ) -> None:
     """Predict promoter activity from FASTA or evaluate a held-out test fold."""
+    from helixa.model import HelixaEnsemble
+
     ens = HelixaEnsemble.from_pretrained(model, folds=_parse_folds(folds), device=device)
 
     if predict_test_fold:
+        from helixa.data import load_dataset
+        from helixa.eval import evaluate_test_fold
+
         split_list = [s.strip() for s in splits.split(",")] if splits else None
         bundle = load_dataset(
             [input_path],
@@ -157,6 +149,8 @@ def predict(
             f"(saved to {output_path})"
         )
         return
+
+    from helixa.predict import predict_fasta
 
     df = predict_fasta(
         ens,
@@ -197,6 +191,9 @@ def score_variants_cmd(
     device: Annotated[str, typer.Option("--device", "-d")] = "auto",
 ) -> None:
     """Zero-shot promoter variant effect scoring (alt - ref) from TSV/CSV or VCF."""
+    from helixa.model import HelixaEnsemble
+    from helixa.predict import score_variants
+
     ens = HelixaEnsemble.from_pretrained(model, folds=_parse_folds(folds), device=device)
     df = score_variants(
         ens,
@@ -235,6 +232,10 @@ def mutagenesis(
     top_motifs: Annotated[int, typer.Option("--top-motifs")] = 8,
 ) -> None:
     """Run exhaustive single-nucleotide in-silico mutagenesis (ISM) and TF motif scanning."""
+    from helixa.ism import run_mutagenesis_fasta
+    from helixa.model import HelixaEnsemble
+    from helixa.motifs import load_motifs
+
     ens = HelixaEnsemble.from_pretrained(model, folds=_parse_folds(folds), device=device)
     motifs = None if no_motifs else load_motifs(motif_db)
     results = run_mutagenesis_fasta(
@@ -248,6 +249,8 @@ def mutagenesis(
         min_abs_effect=min_effect,
     )
     if plot_results:
+        from helixa.plot import plot_ism
+
         for res in results:
             seq_dir = output_dir / res.safe_id
             plot_ism(
@@ -277,6 +280,8 @@ def plot(
     dpi: Annotated[int, typer.Option("--dpi")] = 200,
 ) -> None:
     """Render a 3-panel publication ISM figure from a mutagenesis output directory."""
+    from helixa.plot import plot_ism
+
     saved = plot_ism(input_dir, output_path=output_path, top_k_motifs=top_motifs, dpi=dpi, fmt=fmt)
     console.print(f"[bold green]Saved ISM plot[/bold green] -> {saved}")
 
@@ -332,6 +337,10 @@ def train(
 ) -> None:
     """Train a single Helixa fold or K-fold ensemble on TSV, CSV, BED+FASTA, CSR, or PARM HDF5."""
     if check_cuda:
+        import torch
+
+        from helixa.model import resolve_device_and_amp
+
         dev, use_amp, amp_dtype = resolve_device_and_amp(device)
         console.print(f"PyTorch version : {torch.__version__}")
         console.print(f"CUDA available  : {torch.cuda.is_available()}")
@@ -347,6 +356,12 @@ def train(
             "[bold red]Error:[/bold red] --train and --output are required (unless --check-cuda)."
         )
         raise typer.Exit(code=2)
+
+    import numpy as np
+
+    from helixa.config import HelixaArchConfig
+    from helixa.data import load_dataset, subset_bundle
+    from helixa.train import TrainConfig, train_kfold, train_single_fold
 
     arch = HelixaArchConfig(seq_len=seq_len)
     tcfg = TrainConfig(
@@ -459,6 +474,10 @@ def evaluate(
     device: Annotated[str, typer.Option("--device", "-d")] = "auto",
 ) -> None:
     """Evaluate a Helixa model/ensemble on a held-out test fold (fragment & feature metrics)."""
+    from helixa.data import load_dataset
+    from helixa.eval import evaluate_test_fold
+    from helixa.model import HelixaEnsemble
+
     ens = HelixaEnsemble.from_pretrained(model, folds=_parse_folds(folds), device=device)
     split_list = [s.strip() for s in splits.split(",")] if splits else None
     bundle = load_dataset(
@@ -505,6 +524,8 @@ def export_cmd(
     ] = None,
 ) -> None:
     """Export trained PyTorch (.pt) checkpoints into a Hugging Face safetensors bundle."""
+    from helixa.export import export_checkpoints_to_hf_bundle
+
     ckpts = _expand_path_list(checkpoints)
     card_text = model_card.read_text(encoding="utf-8") if model_card is not None else None
     out = export_checkpoints_to_hf_bundle(
@@ -513,6 +534,56 @@ def export_cmd(
     console.print(
         f"[bold green]Exported {len(ckpts)} fold(s) to safetensors bundle[/bold green] -> {out}"
     )
+
+
+def _inspect_model_config_json(model_id_or_path: str) -> str:
+    from helixa.config import FoldMetadata, HelixaArchConfig, HelixaEnsembleConfig
+    from helixa.hub import resolve_model_source
+
+    source = resolve_model_source(model_id_or_path)
+    if source.is_file():
+        if source.suffix != ".pt":
+            raise ValueError(
+                f"Expected a bundle directory with config.json or a .pt file, got {source}"
+            )
+        import hashlib
+
+        import torch
+
+        ckpt = torch.load(source, map_location="cpu", weights_only=True)
+        arch = HelixaArchConfig(**ckpt.get("arch_cfg", {}))
+        sd = ckpt["state_dict"]
+        n_params = sum(
+            int(v.numel())
+            for k, v in sd.items()
+            if not k.endswith(("running_mean", "running_var", "num_batches_tracked"))
+        )
+        with open(source, "rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+        fm = FoldMetadata(
+            fold=int(ckpt.get("fold", 0)),
+            filename=source.name,
+            sha256=digest,
+            y_mean=float(ckpt.get("y_mean", 0.0)),
+            y_std=float(ckpt.get("y_std", 1.0)),
+            cal_a=float(ckpt.get("cal_a", 1.0)),
+            cal_b=float(ckpt.get("cal_b", 0.0)),
+            best_epoch=ckpt.get("best_epoch"),
+            val_metrics={k: float(v) for k, v in ckpt.get("val_metrics", {}).items()},
+        )
+        cfg = HelixaEnsembleConfig(
+            cell_type=str(ckpt.get("cell_type", "K562")),
+            n_params=n_params,
+            arch=arch,
+            folds=[fm],
+        )
+        return cfg.model_dump_json(indent=2)
+
+    cfg_path = source / "config.json"
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Model directory '{source}' is missing config.json")
+    cfg = HelixaEnsembleConfig.model_validate_json(cfg_path.read_text(encoding="utf-8"))
+    return cfg.model_dump_json(indent=2)
 
 
 @app.command()
@@ -524,9 +595,10 @@ def models(
 ) -> None:
     """List built-in Hugging Face model aliases or inspect a local model bundle."""
     if inspect is not None:
-        ens = HelixaEnsemble.from_pretrained(inspect, device="cpu")
-        console.print(ens.config.model_dump_json(indent=2))
+        console.print(_inspect_model_config_json(inspect))
         return
+
+    from helixa.hub import list_registered_models
 
     table = Table(title="Helixa Pretrained Model Registry")
     table.add_column("Alias", style="bold cyan")
@@ -548,5 +620,7 @@ def fetch_motifs_cmd(
     ] = Path("JASPAR2024_CORE_vertebrates.meme"),
 ) -> None:
     """Download the full JASPAR CORE vertebrates non-redundant MEME motif database."""
+    from helixa.motifs import fetch_jaspar_human_core
+
     saved = fetch_jaspar_human_core(output_path)
     console.print(f"[bold green]Downloaded JASPAR motif database[/bold green] -> {saved}")
