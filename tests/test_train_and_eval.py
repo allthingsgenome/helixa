@@ -215,3 +215,109 @@ def test_regression_metrics_and_clustered_bootstrap() -> None:
     assert boot["point_delta"] > 0.1
     assert boot["ci_95_low"] > 0.0
     assert boot["p_two_sided"] < 0.05
+
+
+def test_assign_kfold_indices_vectorized_parity() -> None:
+    from helixa.data import CSRDatasetBundle
+    from helixa.train import _assign_kfold_indices
+
+    def _ref_assign(feat_ids: np.ndarray | None, n: int, n_folds: int, seed: int) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        if feat_ids is not None:
+            uf = np.unique(feat_ids)
+            if len(uf) >= n_folds:
+                pf = rng.permutation(uf)
+                f2f = {int(fid): int(i % n_folds) for i, fid in enumerate(pf)}
+                return np.array([f2f[int(fid)] for fid in feat_ids], dtype=np.int64)
+        perm = rng.permutation(n)
+        out = np.empty(n, dtype=np.int64)
+        for idx, si in enumerate(perm):
+            out[int(si)] = idx % n_folds
+        return out
+
+    cases: list[tuple[np.ndarray | None, int]] = [
+        (np.array([0, 1, 2, 0, 1, 2, 3, 4, 3, 4], dtype=np.int32), 5),
+        (np.array([-5, 100, 7, -5, 100, 42, 7, 999], dtype=np.int32), 3),
+        (np.array([10, 10, 20, 20, 10, 20], dtype=np.int32), 4),  # fewer unique feats than n_folds
+        (None, 4),
+    ]
+    for fids, nf in cases:
+        n = len(fids) if fids is not None else 15
+        b = CSRDatasetBundle(
+            seq_concat=np.empty(0, dtype=np.uint8),
+            offsets=np.zeros(n + 1, dtype=np.int64),
+            targets=np.zeros(n, dtype=np.float32),
+            feat_ids=fids,
+        )
+        got = _assign_kfold_indices(b, n_folds=nf, seed=42)
+        exp = _ref_assign(fids, n=n, n_folds=nf, seed=42)
+        assert np.array_equal(got, exp)
+
+
+def test_train_single_fold_bn_resync_zero_and_multiepoch(tmp_path: Path) -> None:
+    arch = _tiny_arch()
+    tr_b = load_tsv_dataset(_synth_tsv(tmp_path / "tr.tsv", n=24, seed=5), seq_len=arch.seq_len)
+    va_b = load_tsv_dataset(_synth_tsv(tmp_path / "va.tsv", n=12, seed=6), seq_len=arch.seq_len)
+    tcfg = TrainConfig(
+        epochs=2,
+        batch_size=8,
+        eval_batch_size=8,
+        num_workers=0,
+        bn_resync_batches=0,
+        final_bn_batches=0,
+        cell_type="K562",
+        seed=17,
+    )
+    s1 = train_single_fold(
+        tr_b, va_b, tmp_path / "r1", fold=0, arch_cfg=arch, train_cfg=tcfg, device="cpu"
+    )
+    s2 = train_single_fold(
+        tr_b, va_b, tmp_path / "r2", fold=0, arch_cfg=arch, train_cfg=tcfg, device="cpu"
+    )
+    assert len(s1["history"]) == 2
+    assert s1["val_metrics"] == s2["val_metrics"]
+    assert s1["history"][1]["train_loss"] == s2["history"][1]["train_loss"]
+
+
+def test_train_kfold_zero_copy_index_views_parity(tmp_path: Path) -> None:
+    from helixa.data import subset_bundle
+    from helixa.train import _train_fold_core
+
+    arch = _tiny_arch()
+    bundle = load_tsv_dataset(
+        _synth_tsv(tmp_path / "all.tsv", n=24, seed=13),
+        seq_len=arch.seq_len,
+        feat_col="FEAT",
+    )
+    tcfg = TrainConfig(
+        epochs=2,
+        batch_size=8,
+        eval_batch_size=8,
+        num_workers=0,
+        bn_resync_batches=2,
+        final_bn_batches=2,
+        seed=21,
+    )
+    tr_idx = np.arange(0, 16, dtype=np.int64)
+    va_idx = np.arange(16, 24, dtype=np.int64)
+
+    _, s_sub, p_sub = _train_fold_core(
+        train_data=subset_bundle(bundle, tr_idx),
+        val_data=subset_bundle(bundle, va_idx),
+        fold=0,
+        arch_cfg=arch,
+        train_cfg=tcfg,
+        device="cpu",
+    )
+    _, s_view, p_view = _train_fold_core(
+        train_data=bundle,
+        val_data=bundle,
+        fold=0,
+        arch_cfg=arch,
+        train_cfg=tcfg,
+        device="cpu",
+        train_indices=tr_idx,
+        val_indices=va_idx,
+    )
+    assert s_view["val_metrics"] == s_sub["val_metrics"]
+    assert np.allclose(p_view, p_sub, atol=1e-6)

@@ -23,11 +23,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from pydantic import BaseModel, Field
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from helixa.config import FoldMetadata, HelixaArchConfig, HelixaEnsembleConfig
-from helixa.data import BatchedCSRFragmentDataset, CSRDatasetBundle, subset_bundle
-from helixa.encoding import ADAPTOR_3P, ADAPTOR_5P, ONEHOT_TABLE_CPU, codes_to_onehot
+from helixa.data import BatchedCSRFragmentDataset, CSRDatasetBundle
+from helixa.encoding import ADAPTOR_3P, ADAPTOR_5P, codes_to_onehot, get_onehot_table
 from helixa.eval import compute_regression_metrics
 from helixa.model import (
     HelixaEnsemble,
@@ -107,8 +107,11 @@ def _resync_bn(
     use_amp: bool,
     amp_dtype: torch.dtype,
     seed: int,
+    subset_indices: np.ndarray | None = None,
+    num_workers: int = 0,
 ) -> None:
-    if n_batches <= 0 or len(bundle) == 0:
+    n_items = int(subset_indices.shape[0]) if subset_indices is not None else len(bundle)
+    if n_batches <= 0 or n_items == 0:
         return
     ds = BatchedCSRFragmentDataset(
         bundle.seq_concat,
@@ -120,22 +123,45 @@ def _resync_bn(
         seed=seed,
         seq_len=seq_len,
         drop_last=False,
+        return_targets=False,
+        subset_indices=subset_indices,
     )
+    n_take = min(n_batches, len(ds))
     model.train()
-    for b_idx in range(min(n_batches, len(ds))):
-        codes_cpu, _ = ds[b_idx]
-        if codes_cpu.shape[0] < 2:
-            continue
-        x = codes_to_onehot(codes_cpu.to(device, non_blocking=True), table)
-        if use_amp and device.type == "cuda":
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=True):
+    is_cuda = device.type == "cuda"
+    if is_cuda and num_workers > 0:
+        resync_loader: DataLoader[tuple[torch.Tensor, torch.Tensor]] = DataLoader(
+            Subset(ds, range(n_take)),
+            batch_size=None,
+            num_workers=num_workers,
+            pin_memory=True,
+        )
+        for codes_cpu, _ in resync_loader:
+            if codes_cpu.shape[0] < 2:
+                continue
+            x = codes_to_onehot(codes_cpu.to(device, non_blocking=True), table)
+            if use_amp:
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=True):
+                    _ = model(x)
+            else:
                 _ = model(x)
-        else:
-            _ = model(x)
+    else:
+        for b_idx in range(n_take):
+            codes_cpu, _ = ds[b_idx]
+            if codes_cpu.shape[0] < 2:
+                continue
+            if is_cuda:
+                codes_cpu = codes_cpu.pin_memory()
+            x = codes_to_onehot(codes_cpu.to(device, non_blocking=True), table)
+            if use_amp and is_cuda:
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=True):
+                    _ = model(x)
+            else:
+                _ = model(x)
     model.eval()
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def _predict_raw_csr(
     model: nn.Module,
     bundle: CSRDatasetBundle,
@@ -146,34 +172,52 @@ def _predict_raw_csr(
     use_amp: bool,
     amp_dtype: torch.dtype,
     num_workers: int,
+    loader: DataLoader[tuple[torch.Tensor, torch.Tensor]] | None = None,
+    n_samples: int | None = None,
+    subset_indices: np.ndarray | None = None,
 ) -> np.ndarray:
     model.eval()
-    ds = BatchedCSRFragmentDataset(
-        bundle.seq_concat,
-        bundle.offsets,
-        bundle.targets,
-        batch_size=batch_size,
-        random_pad=False,
-        shuffle=False,
-        seed=0,
-        seq_len=seq_len,
-        drop_last=False,
+    total = (
+        n_samples
+        if n_samples is not None
+        else (int(subset_indices.shape[0]) if subset_indices is not None else len(bundle))
     )
-    loader = DataLoader(
-        ds, batch_size=None, num_workers=num_workers, pin_memory=(device.type == "cuda")
-    )
-    parts: list[np.ndarray] = []
-    for codes_cpu, _ in loader:
+    if total == 0:
+        return np.empty(0, dtype=np.float64)
+
+    eff_loader = loader
+    if eff_loader is None:
+        ds = BatchedCSRFragmentDataset(
+            bundle.seq_concat,
+            bundle.offsets,
+            bundle.targets,
+            batch_size=batch_size,
+            random_pad=False,
+            shuffle=False,
+            seed=0,
+            seq_len=seq_len,
+            drop_last=False,
+            return_targets=False,
+            subset_indices=subset_indices,
+        )
+        eff_loader = DataLoader(
+            ds, batch_size=None, num_workers=num_workers, pin_memory=(device.type == "cuda")
+        )
+
+    out_all = np.empty(total, dtype=np.float64)
+    pos = 0
+    is_cuda = device.type == "cuda"
+    for codes_cpu, _ in eff_loader:
+        bsz = int(codes_cpu.shape[0])
         x = codes_to_onehot(codes_cpu.to(device, non_blocking=True), table)
-        if use_amp and device.type == "cuda":
+        if use_amp and is_cuda:
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=True):
                 out = model(x)
         else:
             out = model(x)
-        parts.append(out.float().cpu().numpy())
-    return (
-        np.concatenate(parts, axis=0).astype(np.float64) if parts else np.empty(0, dtype=np.float64)
-    )
+        out_all[pos : pos + bsz] = out.float().cpu().numpy()
+        pos += bsz
+    return out_all
 
 
 def _train_fold_core(
@@ -183,6 +227,8 @@ def _train_fold_core(
     arch_cfg: HelixaArchConfig,
     train_cfg: TrainConfig,
     device: str = "auto",
+    train_indices: np.ndarray | None = None,
+    val_indices: np.ndarray | None = None,
 ) -> tuple[HelixaModel, dict[str, Any], np.ndarray]:
     """Train one fold and return the calibrated ``HelixaModel``, summary, and val predictions."""
     t_start = time.perf_counter()
@@ -197,12 +243,16 @@ def _train_fold_core(
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    table = ONEHOT_TABLE_CPU.to(dev)
+    table = get_onehot_table(dev)
     use_grad_scaler = use_amp and dev.type == "cuda" and amp_dtype == torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
 
-    tr_y_raw = train_data.targets.astype(np.float64)
-    va_y_raw = val_data.targets.astype(np.float64)
+    tr_targets = (
+        train_data.targets[train_indices] if train_indices is not None else train_data.targets
+    )
+    va_targets = val_data.targets[val_indices] if val_indices is not None else val_data.targets
+    tr_y_raw = tr_targets.astype(np.float64)
+    va_y_raw = va_targets.astype(np.float64)
     y_mean = float(np.mean(tr_y_raw))
     y_std = max(float(np.std(tr_y_raw)), 1e-6)
     tr_y_fit = ((tr_y_raw - y_mean) / y_std).astype(np.float32)
@@ -212,6 +262,8 @@ def _train_fold_core(
     ema_model.eval()
     for p in ema_model.parameters():
         p.requires_grad_(False)
+    ema_params = tuple(ema_model.parameters())
+    live_params = tuple(model.parameters())
 
     n_params = count_parameters(model)
     optimizer = torch.optim.AdamW(
@@ -233,106 +285,208 @@ def _train_fold_core(
             pg["lr"] = lr
         return lr
 
+    val_ds = BatchedCSRFragmentDataset(
+        val_data.seq_concat,
+        val_data.offsets,
+        va_targets,
+        batch_size=train_cfg.eval_batch_size,
+        random_pad=False,
+        shuffle=False,
+        seed=0,
+        seq_len=arch_cfg.seq_len,
+        drop_last=False,
+        return_targets=False,
+        subset_indices=val_indices,
+    )
+    val_loader: DataLoader[tuple[torch.Tensor, torch.Tensor]] = DataLoader(
+        val_ds,
+        batch_size=None,
+        num_workers=train_cfg.num_workers,
+        pin_memory=(dev.type == "cuda"),
+        persistent_workers=(train_cfg.num_workers > 0),
+    )
+
     best_val_r = -2.0
-    best_state = {k: v.detach().cpu().clone() for k, v in ema_model.state_dict().items()}
+    best_state = {
+        k: v.detach().to(device="cpu", copy=True) for k, v in ema_model.state_dict().items()
+    }
     best_epoch = 1
     stale = 0
     global_step = 0
     history: list[dict[str, Any]] = []
+    loss_accum = torch.zeros((), dtype=torch.float64, device=dev)
 
-    for epoch in range(1, train_cfg.epochs + 1):
-        ep_t0 = time.perf_counter()
-        tr_ds = BatchedCSRFragmentDataset(
-            train_data.seq_concat,
-            train_data.offsets,
-            tr_y_fit,
-            batch_size=train_cfg.batch_size,
-            random_pad=True,
-            shuffle=True,
-            seed=eff_seed + epoch * 997,
-            seq_len=arch_cfg.seq_len,
-            drop_last=False,
-        )
-        tr_loader = DataLoader(
-            tr_ds,
-            batch_size=None,
-            num_workers=train_cfg.num_workers,
-            pin_memory=(dev.type == "cuda"),
-        )
+    try:
+        for epoch in range(1, train_cfg.epochs + 1):
+            ep_t0 = time.perf_counter()
+            tr_ds = BatchedCSRFragmentDataset(
+                train_data.seq_concat,
+                train_data.offsets,
+                tr_y_fit,
+                batch_size=train_cfg.batch_size,
+                random_pad=True,
+                shuffle=True,
+                seed=eff_seed + epoch * 997,
+                seq_len=arch_cfg.seq_len,
+                drop_last=False,
+                subset_indices=train_indices,
+            )
+            tr_loader = DataLoader(
+                tr_ds,
+                batch_size=None,
+                num_workers=train_cfg.num_workers,
+                pin_memory=(dev.type == "cuda"),
+            )
 
-        model.train()
-        loss_sum = 0.0
-        n_seen = 0
-        last_lr = train_cfg.lr_max
-        last_log_t = ep_t0
-        n_batches = len(tr_ds)
+            model.train()
+            loss_accum.zero_()
+            n_seen = 0
+            last_lr = train_cfg.lr_max
+            last_log_t = ep_t0
+            n_batches = len(tr_ds)
 
-        for b_idx, (codes_cpu, y_cpu) in enumerate(tr_loader, start=1):
-            if codes_cpu.shape[0] < 2:
-                # BatchNorm1d requires >= 2 samples in training mode
-                continue
-            last_lr = _set_lr(global_step)
-            x = codes_to_onehot(codes_cpu.to(dev, non_blocking=True), table)
-            y_b = y_cpu.to(dev, non_blocking=True)
-            optimizer.zero_grad(set_to_none=True)
+            for b_idx, (codes_cpu, y_cpu) in enumerate(tr_loader, start=1):
+                if codes_cpu.shape[0] < 2:
+                    # BatchNorm1d requires >= 2 samples in training mode
+                    continue
+                last_lr = _set_lr(global_step)
+                x = codes_to_onehot(codes_cpu.to(dev, non_blocking=True), table)
+                y_b = y_cpu.to(dev, non_blocking=True)
+                optimizer.zero_grad(set_to_none=True)
 
-            if use_amp and dev.type == "cuda":
-                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=True):
+                if use_amp and dev.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=True):
+                        preds = model(x)
+                else:
                     preds = model(x)
-            else:
-                preds = model(x)
 
-            loss = _hybrid_loss(preds, y_b, train_cfg.corr_weight)
-            if use_grad_scaler:
-                scaler.scale(loss).backward()
-                if train_cfg.grad_clip > 0.0:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                if train_cfg.grad_clip > 0.0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
-                optimizer.step()
-            global_step += 1
+                loss = _hybrid_loss(preds, y_b, train_cfg.corr_weight)
+                if use_grad_scaler:
+                    scaler.scale(loss).backward()
+                    if train_cfg.grad_clip > 0.0:
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    if train_cfg.grad_clip > 0.0:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
+                    optimizer.step()
+                global_step += 1
 
-            decay = min(train_cfg.ema_decay_max, float(1 + global_step) / float(10 + global_step))
-            with torch.no_grad():
-                for ema_p, live_p in zip(ema_model.parameters(), model.parameters(), strict=True):
-                    ema_p.mul_(decay).add_(live_p, alpha=1.0 - decay)
-
-            bsz = int(y_b.shape[0])
-            loss_sum += float(loss.item()) * bsz
-            n_seen += bsz
-
-            now = time.perf_counter()
-            if (now - last_log_t >= train_cfg.log_interval_sec) or (b_idx == 1 and epoch == 1):
-                elapsed = max(now - ep_t0, 1e-6)
-                rate = n_seen / elapsed
-                eta_s = max(0.0, (len(tr_y_fit) - n_seen) / max(rate, 1e-6))
-                print(
-                    f"  [fold {fold} ep {epoch:02d}/{train_cfg.epochs:02d} "
-                    f"batch {b_idx}/{n_batches}] loss={loss_sum / max(1, n_seen):.4f} "
-                    f"rate={rate:,.0f} frag/s eta={eta_s:.0f}s",
-                    flush=True,
+                decay = min(
+                    train_cfg.ema_decay_max, float(1 + global_step) / float(10 + global_step)
                 )
-                last_log_t = now
+                with torch.no_grad():
+                    torch._foreach_mul_(ema_params, decay)
+                    torch._foreach_add_(ema_params, live_params, alpha=1.0 - decay)
 
+                bsz = int(y_b.shape[0])
+                loss_accum.add_(loss.detach().double() * float(bsz))
+                n_seen += bsz
+
+                now = time.perf_counter()
+                if (now - last_log_t >= train_cfg.log_interval_sec) or (b_idx == 1 and epoch == 1):
+                    elapsed = max(now - ep_t0, 1e-6)
+                    rate = n_seen / elapsed
+                    eta_s = max(0.0, (len(tr_y_fit) - n_seen) / max(rate, 1e-6))
+                    loss_val = float(loss_accum.item()) / max(1, n_seen)
+                    print(
+                        f"  [fold {fold} ep {epoch:02d}/{train_cfg.epochs:02d} "
+                        f"batch {b_idx}/{n_batches}] loss={loss_val:.4f} "
+                        f"rate={rate:,.0f} frag/s eta={eta_s:.0f}s",
+                        flush=True,
+                    )
+                    last_log_t = now
+
+            _resync_bn(
+                ema_model,
+                train_data,
+                tr_y_fit,
+                batch_size=train_cfg.eval_batch_size,
+                n_batches=train_cfg.bn_resync_batches,
+                seq_len=arch_cfg.seq_len,
+                device=dev,
+                table=table,
+                use_amp=use_amp,
+                amp_dtype=amp_dtype,
+                seed=eff_seed + epoch * 31,
+                subset_indices=train_indices,
+                num_workers=train_cfg.num_workers,
+            )
+            va_raw = _predict_raw_csr(
+                ema_model,
+                val_data,
+                batch_size=train_cfg.eval_batch_size,
+                seq_len=arch_cfg.seq_len,
+                device=dev,
+                table=table,
+                use_amp=use_amp,
+                amp_dtype=amp_dtype,
+                num_workers=train_cfg.num_workers,
+                loader=val_loader,
+                n_samples=len(va_y_raw),
+                subset_indices=val_indices,
+            )
+            va_uncal = va_raw * y_std + y_mean
+            va_m = compute_regression_metrics(va_y_raw, va_uncal)
+            ep_dt = time.perf_counter() - ep_t0
+            train_loss = float(loss_accum.item()) / max(1, n_seen)
+
+            rec = {
+                "epoch": epoch,
+                "train_loss": round(train_loss, 5),
+                "val_pearson_r": va_m["pearson_r"],
+                "val_spearman_r": va_m["spearman_r"],
+                "val_rmse": va_m["rmse"],
+                "val_r2": va_m["r2"],
+                "val_cal_slope": va_m["cal_slope"],
+                "lr": round(last_lr, 7),
+                "epoch_sec": round(ep_dt, 1),
+            }
+            history.append(rec)
+            print(
+                f"[fold {fold} ep {epoch:02d}/{train_cfg.epochs:02d}] "
+                f"loss={train_loss:.4f} val_r={va_m['pearson_r']:.5f} "
+                f"val_rmse={va_m['rmse']:.4f} lr={last_lr:.2e} ({ep_dt:.1f}s)",
+                flush=True,
+            )
+
+            if math.isfinite(va_m["pearson_r"]) and va_m["pearson_r"] > best_val_r + 1e-5:
+                best_val_r = va_m["pearson_r"]
+                best_epoch = epoch
+                for k, v in ema_model.state_dict().items():
+                    best_state[k].copy_(v.detach())
+                stale = 0
+            else:
+                stale += 1
+                if epoch >= 3 and stale >= train_cfg.patience:
+                    print(
+                        f"[fold {fold}] Early stopping at epoch {epoch} "
+                        f"(best={best_epoch}, r={best_val_r:.5f})",
+                        flush=True,
+                    )
+                    break
+
+        ema_model.load_state_dict(best_state, strict=True)
         _resync_bn(
             ema_model,
             train_data,
             tr_y_fit,
             batch_size=train_cfg.eval_batch_size,
-            n_batches=train_cfg.bn_resync_batches,
+            n_batches=train_cfg.final_bn_batches,
             seq_len=arch_cfg.seq_len,
             device=dev,
             table=table,
             use_amp=use_amp,
             amp_dtype=amp_dtype,
-            seed=eff_seed + epoch * 31,
+            seed=eff_seed + 9999,
+            subset_indices=train_indices,
+            num_workers=train_cfg.num_workers,
         )
-        va_raw = _predict_raw_csr(
+
+        va_raw_best = _predict_raw_csr(
             ema_model,
             val_data,
             batch_size=train_cfg.eval_batch_size,
@@ -342,72 +496,13 @@ def _train_fold_core(
             use_amp=use_amp,
             amp_dtype=amp_dtype,
             num_workers=train_cfg.num_workers,
+            loader=val_loader,
+            n_samples=len(va_y_raw),
+            subset_indices=val_indices,
         )
-        va_uncal = va_raw * y_std + y_mean
-        va_m = compute_regression_metrics(va_y_raw, va_uncal)
-        ep_dt = time.perf_counter() - ep_t0
-        train_loss = loss_sum / max(1, n_seen)
+    finally:
+        del val_loader
 
-        rec = {
-            "epoch": epoch,
-            "train_loss": round(train_loss, 5),
-            "val_pearson_r": va_m["pearson_r"],
-            "val_spearman_r": va_m["spearman_r"],
-            "val_rmse": va_m["rmse"],
-            "val_r2": va_m["r2"],
-            "val_cal_slope": va_m["cal_slope"],
-            "lr": round(last_lr, 7),
-            "epoch_sec": round(ep_dt, 1),
-        }
-        history.append(rec)
-        print(
-            f"[fold {fold} ep {epoch:02d}/{train_cfg.epochs:02d}] "
-            f"loss={train_loss:.4f} val_r={va_m['pearson_r']:.5f} "
-            f"val_rmse={va_m['rmse']:.4f} lr={last_lr:.2e} ({ep_dt:.1f}s)",
-            flush=True,
-        )
-
-        if math.isfinite(va_m["pearson_r"]) and va_m["pearson_r"] > best_val_r + 1e-5:
-            best_val_r = va_m["pearson_r"]
-            best_epoch = epoch
-            best_state = {k: v.detach().cpu().clone() for k, v in ema_model.state_dict().items()}
-            stale = 0
-        else:
-            stale += 1
-            if epoch >= 3 and stale >= train_cfg.patience:
-                print(
-                    f"[fold {fold}] Early stopping at epoch {epoch} "
-                    f"(best={best_epoch}, r={best_val_r:.5f})",
-                    flush=True,
-                )
-                break
-
-    ema_model.load_state_dict(best_state, strict=True)
-    _resync_bn(
-        ema_model,
-        train_data,
-        tr_y_fit,
-        batch_size=train_cfg.eval_batch_size,
-        n_batches=train_cfg.final_bn_batches,
-        seq_len=arch_cfg.seq_len,
-        device=dev,
-        table=table,
-        use_amp=use_amp,
-        amp_dtype=amp_dtype,
-        seed=eff_seed + 9999,
-    )
-
-    va_raw_best = _predict_raw_csr(
-        ema_model,
-        val_data,
-        batch_size=train_cfg.eval_batch_size,
-        seq_len=arch_cfg.seq_len,
-        device=dev,
-        table=table,
-        use_amp=use_amp,
-        amp_dtype=amp_dtype,
-        num_workers=train_cfg.num_workers,
-    )
     va_uncal_best = va_raw_best * y_std + y_mean
     cal_a, cal_b = _fit_affine_calibration(va_y_raw, va_uncal_best, 0.90, 1.25)
     va_cal_final = cal_a * va_uncal_best + cal_b
@@ -510,12 +605,16 @@ def _assign_kfold_indices(bundle: CSRDatasetBundle, n_folds: int, seed: int) -> 
         unique_feats = np.unique(bundle.feat_ids)
         if len(unique_feats) >= n_folds:
             perm_feats = rng.permutation(unique_feats)
-            feat_to_fold = {int(fid): int(i % n_folds) for i, fid in enumerate(perm_feats)}
-            return np.array([feat_to_fold[int(fid)] for fid in bundle.feat_ids], dtype=np.int64)
+            inv_perm = np.empty(len(unique_feats), dtype=np.int64)
+            inv_perm[np.searchsorted(unique_feats, perm_feats)] = (
+                np.arange(len(unique_feats), dtype=np.int64) % n_folds
+            )
+            return np.asarray(
+                inv_perm[np.searchsorted(unique_feats, bundle.feat_ids)], dtype=np.int64
+            )
     perm = rng.permutation(n)
     fold_ids = np.empty(n, dtype=np.int64)
-    for idx, sample_i in enumerate(perm):
-        fold_ids[int(sample_i)] = idx % n_folds
+    fold_ids[perm] = np.arange(n, dtype=np.int64) % n_folds
     return fold_ids
 
 
@@ -561,16 +660,16 @@ def train_kfold(
             raise ValueError(
                 f"Fold {k} produced an empty split (train={len(tr_idx)}, val={len(val_idx)})."
             )
-        tr_sub = subset_bundle(dataset, tr_idx)
-        va_sub = subset_bundle(dataset, val_idx)
 
         wrapped, summary, va_preds = _train_fold_core(
-            train_data=tr_sub,
-            val_data=va_sub,
+            train_data=dataset,
+            val_data=dataset,
             fold=k,
             arch_cfg=arch,
             train_cfg=tcfg,
             device=device,
+            train_indices=tr_idx,
+            val_indices=val_idx,
         )
         models.append(wrapped)
         fold_summaries.append(summary)
@@ -579,7 +678,7 @@ def train_kfold(
         )
         plot_training_curves(summary["history"], perf_dir / f"fold{k}_loss_per_epoch.png")
         plot_validation_scatter(
-            va_sub.targets,
+            dataset.targets[val_idx],
             va_preds,
             summary["val_metrics"],
             f"Helixa ({tcfg.cell_type}) Fold {k} — Validation Scatter",
