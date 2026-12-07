@@ -162,6 +162,14 @@ helixa evaluate --input test_fold.bed.gz --reference-fasta hg19.fa.gz \
   --target-col Log2RPM_K562 --model k562 --output eval_k562/
 ```
 
+### Example ISM & Motif Output
+
+Single-nucleotide *in-silico* mutagenesis of the endogenous 232 bp human **CXCR4** promoter (`chr2:136875708-136875939:-`) produced by `helixa mutagenesis` + `helixa plot` using the 5-fold `k562` ensemble (Pearson *r* = `0.85647` vs. experimental K562 saturated mutagenesis), resolving its canonical **SP1**, **NRF1** (`GCGCATGCGC`), and **TBP/TATA** (`TATAAAAG`) activating motifs:
+
+<p align="center">
+  <img src="assets/example_cxcr4_ism.png" alt="Helixa K562 ISM profile of the human CXCR4 promoter" width="900" />
+</p>
+
 ---
 
 ## Documentation

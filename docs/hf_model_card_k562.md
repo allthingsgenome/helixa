@@ -17,6 +17,10 @@ datasets:
 
 # Helixa K562 (`allthingsgenome/helixa-k562`)
 
+<p align="center">
+  <img src="assets/logo.png" alt="helixa" width="460" />
+</p>
+
 **Helixa K562** is a 5-fold cross-validation ensemble of **`HelixaNet`** (**517,143 parameters per fold**, `safetensors` format) trained on the human K562 promoter MPRA dataset (**GSE301246 `v2_MH4`**). It predicts quantitative human promoter activity (`Log2RPM`), scores non-coding promoter variants (SNVs and indels), and performs nucleotide-resolution *in-silico* mutagenesis (ISM) with TF motif scanning.
 
 - **Code & CLI Repository:** [github.com/allthingsgenome/helixa](https://github.com/allthingsgenome/helixa)
@@ -62,6 +66,12 @@ helixa predict --input promoters.fa --output preds.tsv --model k562 --include-st
 helixa score-variants --input variants.vcf --reference-fasta hg38.fa --output scored.tsv --model k562
 helixa mutagenesis --input promoters.fa --output ism_out/ --model k562 --plot
 ```
+
+### Example Output: Human `CXCR4` Promoter ISM
+
+Single-nucleotide *in-silico* mutagenesis of the endogenous 232 bp human **CXCR4** promoter (`chr2:136875708-136875939:-`, Pearson *r* = `0.85647` vs. experimental K562 saturated mutagenesis) rendered with `helixa plot`, highlighting its canonical **SP1**, **NRF1** (`GCGCATGCGC`), and **TBP/TATA** (`TATAAAAG`) regulatory elements:
+
+![Helixa K562 ISM profile of the human CXCR4 promoter](assets/example_cxcr4_ism.png)
 
 ---
 
