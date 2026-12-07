@@ -531,6 +531,10 @@ def train_kfold(
     """Train a multi-fold cross-validation ``HelixaEnsemble`` and save a unified HF bundle."""
     if n_folds < 2:
         raise ValueError(f"n_folds must be >= 2, got {n_folds}")
+    if len(dataset) < n_folds:
+        raise ValueError(
+            f"Dataset has only {len(dataset)} samples, which is fewer than n_folds={n_folds}."
+        )
     arch = arch_cfg if arch_cfg is not None else HelixaArchConfig()
     tcfg = train_cfg if train_cfg is not None else TrainConfig()
     out_dir = Path(output_dir)
@@ -543,12 +547,20 @@ def train_kfold(
         if fold_assignments is not None
         else _assign_kfold_indices(dataset, n_folds=n_folds, seed=tcfg.seed)
     )
+    if len(folds_arr) != len(dataset):
+        raise ValueError(
+            f"fold_assignments length ({len(folds_arr)}) != dataset size ({len(dataset)})."
+        )
 
     models: list[HelixaModel] = []
     fold_summaries: list[dict[str, Any]] = []
     for k in range(n_folds):
         val_idx = np.flatnonzero(folds_arr == k)
         tr_idx = np.flatnonzero(folds_arr != k)
+        if len(tr_idx) == 0 or len(val_idx) == 0:
+            raise ValueError(
+                f"Fold {k} produced an empty split (train={len(tr_idx)}, val={len(val_idx)})."
+            )
         tr_sub = subset_bundle(dataset, tr_idx)
         va_sub = subset_bundle(dataset, val_idx)
 

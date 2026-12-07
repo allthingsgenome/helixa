@@ -283,3 +283,31 @@ def test_cli_train_smoke(tmp_path: Path) -> None:
     assert res.exit_code == 0, res.output
     assert (out_dir / "fold0.safetensors").exists()
     assert (out_dir / "config.json").exists()
+
+    # --folds 1 without --val executes 90/10 single-fold split
+    out_split = tmp_path / "trained_90_10"
+    res_split = runner.invoke(
+        app,
+        [
+            "train",
+            "--train",
+            str(tr_tsv),
+            "--output",
+            str(out_split),
+            "--folds",
+            "1",
+            "--epochs",
+            "1",
+            "--batch-size",
+            "8",
+            "--num-workers",
+            "0",
+            "--seq-len",
+            "128",
+            "--device",
+            "cpu",
+        ],
+    )
+    assert res_split.exit_code == 0, res_split.output
+    assert (out_split / "fold0.safetensors").exists()
+    assert not (out_split / "fold1.safetensors").exists()

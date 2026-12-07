@@ -180,10 +180,11 @@ def test_load_csr_dir_and_batched_dataset(tmp_path: Path) -> None:
 
 
 def test_load_parm_hdf5_onehot_and_string_schemas(tmp_path: Path) -> None:
-    # Schema A: PARM-style one-hot (N, 4, L) + cell-type dataset
+    # Schema A: PARM-style one-hot (N, 4, L) + cell-type dataset (including 0.25 N encoding)
     h5_onehot = tmp_path / "fold0.hdf5"
     oh = np.zeros((3, 4, 60), dtype=np.float32)
     oh[0, 0, 10:50] = 1.0  # A's
+    oh[0, :, 20] = 0.25  # Uniform [0.25]*4 N base must map to code 4, not A (0)
     oh[1, 1, 5:45] = 1.0  # C's
     oh[2, 2, 0:60] = 1.0  # G's
     with h5py.File(h5_onehot, "w") as fh:
@@ -194,9 +195,11 @@ def test_load_parm_hdf5_onehot_and_string_schemas(tmp_path: Path) -> None:
     assert len(b.targets) == 2
     assert b.n_dropped_nonfinite == 1
     assert np.allclose(b.targets, [1.2, 3.4])
-    # Verify non-zero region recovered accurately
+    # Verify non-zero region recovered accurately and [0.25]*4 mapped to code 4
     s0 = b.seq_concat[b.offsets[0] : b.offsets[1]]
-    assert np.all(s0 == 0) and len(s0) == 40
+    assert len(s0) == 40
+    assert s0[10] == 4
+    assert np.all(np.delete(s0, 10) == 0)
 
     # Schema B: string sequences dataset
     h5_str = tmp_path / "str.hdf5"

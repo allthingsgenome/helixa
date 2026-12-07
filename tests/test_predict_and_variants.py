@@ -132,12 +132,13 @@ def test_score_variants_vcf_snv_and_indel(tmp_path: Path) -> None:
         "##fileformat=VCFv4.2\n"
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
         "chr1\t120\trs_snv\tT\tA,C\t.\tPASS\t.\n"
-        "chr1\t121\trs_del\tAC\tA\t.\tPASS\t.\n",
+        "chr1\t121\trs_del\tAC\tA\t.\tPASS\t.\n"
+        "chr1\t121\trs_sv\tA\t<DEL>\t.\tPASS\t.\n",
         encoding="utf-8",
     )
 
     df = score_variants(ens, vcf, reference_fasta=ref_fa, window_size=100, batch_size=8)
-    # Multi-allelic SNV (A, C) + deletion = 3 rows
+    # Multi-allelic SNV (A, C) + deletion = 3 rows (symbolic <DEL> skipped cleanly)
     assert len(df) == 3
     assert df["id"].tolist() == ["rs_snv", "rs_snv", "rs_del"]
     assert df["alt"].tolist() == ["A", "C", "A"]

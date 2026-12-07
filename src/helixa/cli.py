@@ -5,13 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated, Literal
 
+import numpy as np
 import torch
 import typer
 from rich.console import Console
 from rich.table import Table
 
 from helixa.config import HelixaArchConfig
-from helixa.data import load_dataset
+from helixa.data import load_dataset, subset_bundle
 from helixa.eval import evaluate_test_fold
 from helixa.export import export_checkpoints_to_hf_bundle
 from helixa.hub import list_registered_models
@@ -120,6 +121,8 @@ def predict(
     seq_col: Annotated[str, typer.Option("--seq-col")] = "sequence",
     target_col: Annotated[str, typer.Option("--target-col")] = "activity",
     feat_col: Annotated[str | None, typer.Option("--feat-col")] = None,
+    sense_col: Annotated[str | None, typer.Option("--sense-col")] = None,
+    feat_type_col: Annotated[str | None, typer.Option("--feat-type-col")] = None,
     reference_fasta: Annotated[Path | None, typer.Option("--reference-fasta")] = None,
     splits: Annotated[
         str | None, typer.Option("--splits", help="CSR split names (comma-separated).")
@@ -137,6 +140,8 @@ def predict(
             seq_col=seq_col,
             target_col=target_col,
             feat_col=feat_col,
+            sense_col=sense_col,
+            feat_type_col=feat_type_col,
             reference_fasta=reference_fasta,
             split_names=split_list,
             cell_type=ens.cell_type,
@@ -272,10 +277,7 @@ def plot(
     dpi: Annotated[int, typer.Option("--dpi")] = 200,
 ) -> None:
     """Render a 3-panel publication ISM figure from a mutagenesis output directory."""
-    resolved_out = output_path
-    if resolved_out is None:
-        resolved_out = input_dir / f"ism_{input_dir.name}.{fmt}"
-    saved = plot_ism(input_dir, output_path=resolved_out, top_k_motifs=top_motifs, dpi=dpi)
+    saved = plot_ism(input_dir, output_path=output_path, top_k_motifs=top_motifs, dpi=dpi, fmt=fmt)
     console.print(f"[bold green]Saved ISM plot[/bold green] -> {saved}")
 
 
@@ -399,11 +401,31 @@ def train(
             f"val_r={summary['val_metrics']['pearson_r']:.5f}, "
             f"val_rmse={summary['val_metrics']['rmse']:.4f} ({output_dir})"
         )
+    elif n_folds == 1:
+        n_total = len(tr_bundle)
+        if n_total < 2:
+            console.print("[bold red]Error:[/bold red] Need at least 2 samples for 90/10 split.")
+            raise typer.Exit(code=2)
+        rng = np.random.default_rng(seed)
+        perm = rng.permutation(n_total)
+        n_val = max(1, int(round(n_total * 0.1)))
+        if n_val >= n_total:
+            n_val = 1
+        va_sub = subset_bundle(tr_bundle, perm[:n_val])
+        tr_sub = subset_bundle(tr_bundle, perm[n_val:])
+        summary = train_single_fold(
+            tr_sub, va_sub, output_dir, fold=fold, arch_cfg=arch, train_cfg=tcfg, device=device
+        )
+        console.print(
+            f"[bold green]Trained 90/10 single fold {fold}[/bold green] -> "
+            f"val_r={summary['val_metrics']['pearson_r']:.5f}, "
+            f"val_rmse={summary['val_metrics']['rmse']:.4f} ({output_dir})"
+        )
     else:
         summary = train_kfold(
             tr_bundle,
             output_dir,
-            n_folds=max(2, n_folds),
+            n_folds=n_folds,
             arch_cfg=arch,
             train_cfg=tcfg,
             device=device,
@@ -428,6 +450,8 @@ def evaluate(
     seq_col: Annotated[str, typer.Option("--seq-col")] = "sequence",
     target_col: Annotated[str, typer.Option("--target-col")] = "activity",
     feat_col: Annotated[str | None, typer.Option("--feat-col")] = None,
+    sense_col: Annotated[str | None, typer.Option("--sense-col")] = None,
+    feat_type_col: Annotated[str | None, typer.Option("--feat-type-col")] = None,
     reference_fasta: Annotated[Path | None, typer.Option("--reference-fasta")] = None,
     splits: Annotated[str | None, typer.Option("--splits")] = None,
     batch_size: Annotated[int, typer.Option("--batch-size", "-b")] = 1024,
@@ -443,6 +467,8 @@ def evaluate(
         seq_col=seq_col,
         target_col=target_col,
         feat_col=feat_col,
+        sense_col=sense_col,
+        feat_type_col=feat_type_col,
         reference_fasta=reference_fasta,
         split_names=split_list,
         cell_type=ens.cell_type,

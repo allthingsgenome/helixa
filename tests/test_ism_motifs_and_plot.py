@@ -141,19 +141,21 @@ def test_mutagenesis_fasta_special_headers_and_plotting(tmp_path: Path) -> None:
     ens = _make_mini_ensemble()
     fa = tmp_path / "promoters.fa"
     hdr1 = "CXCR4_chr2:136875708:136875939:-"
-    hdr2 = "prom/1 | synthetic test"
+    hdr2 = "prom/1 | synthetic $test"
     seq1 = "ACACACACACTATAAAAGACACACACACGGGGGCGGGGACACACACAC"
     seq2 = "GCTAGCTAGCCAAGATGGCGCTAGCTAGCTTATCTCTAGCTAGCTAGC"
-    write_fasta([(hdr1, seq1), (hdr2, seq2)], fa)
+    write_fasta([(hdr1, seq1), (hdr2, seq2), ("A", seq1), ("A", seq1), ("A_2", seq2)], fa)
 
     ism_root = tmp_path / "ism_out"
     results = run_mutagenesis_fasta(
         ens, fa, ism_root, batch_size=32, min_abs_effect=0.0, pwm_rel_threshold=0.70
     )
-    assert len(results) == 2
+    assert len(results) == 5
+    # Duplicate/colliding names ("A", "A", "A_2") must all get distinct directories
+    assert len({r.safe_id for r in results}) == 5
 
     # Original header preserved verbatim inside metadata.json while directory name is safe
-    for orig_hdr, res in zip([hdr1, hdr2], results, strict=True):
+    for orig_hdr, res in zip([hdr1, hdr2], results[:2], strict=True):
         seq_dir = ism_root / res.safe_id
         assert seq_dir.is_dir()
         assert "/" not in res.safe_id and ":" not in res.safe_id and " " not in res.safe_id

@@ -489,6 +489,10 @@ class HelixaModel:
         return_raw: bool = False,
     ) -> np.ndarray:
         """Predict activity from pre-encoded ``(N, seq_len)`` uint8 code array."""
+        if codes.ndim != 2 or codes.shape[1] != self.net.cfg.seq_len:
+            raise ValueError(
+                f"Expected codes shape (N, {self.net.cfg.seq_len}), got {tuple(codes.shape)}"
+            )
         n = int(codes.shape[0])
         if n == 0:
             return np.empty(0, dtype=np.float64)
@@ -688,7 +692,7 @@ class HelixaEnsemble:
         use_amp: bool,
         amp_dtype: torch.dtype,
     ) -> HelixaEnsemble:
-        ckpt = torch.load(pt_path, map_location="cpu", weights_only=False)
+        ckpt = torch.load(pt_path, map_location="cpu", weights_only=True)
         arch = HelixaArchConfig(**ckpt.get("arch_cfg", {}))
         net = HelixaNet(arch)
         net.load_state_dict(ckpt["state_dict"], strict=True)

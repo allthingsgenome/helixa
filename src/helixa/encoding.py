@@ -26,7 +26,6 @@ for _ch, _idx in (("A", 0), ("C", 1), ("G", 2), ("T", 3)):
     BASE_LUT[ord(_ch.lower())] = _idx
 
 RC_CODE_LUT: np.ndarray = np.array([3, 2, 1, 0, 4], dtype=np.uint8)
-_RC_TRANS = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
 
 # Code 4 maps strictly to [0, 0, 0, 0] (zero padding), never [0.25, 0.25, 0.25, 0.25].
 ONEHOT_TABLE_CPU: torch.Tensor = torch.tensor(

@@ -97,7 +97,7 @@ def export_checkpoints_to_hf_bundle(
 
     for idx, raw_p in enumerate(ckpt_paths):
         p = Path(raw_p)
-        ckpt = torch.load(p, map_location="cpu", weights_only=False)
+        ckpt = torch.load(p, map_location="cpu", weights_only=True)
         this_arch = HelixaArchConfig(**ckpt.get("arch_cfg", {}))
         if arch_cfg is None:
             arch_cfg = this_arch

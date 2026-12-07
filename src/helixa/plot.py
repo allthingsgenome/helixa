@@ -41,15 +41,16 @@ def plot_ism(
     output_path: Path | str | None = None,
     top_k_motifs: int = 8,
     dpi: int = 200,
+    fmt: str = "pdf",
 ) -> Path:
     """Render a 3-panel publication ISM figure (importance + motifs, base track, 4xL heatmap)."""
     if isinstance(ism_dir_or_result, ISMResult):
         res = ism_dir_or_result
-        default_out = Path(f"ism_{res.safe_id}.pdf")
+        default_out = Path(f"ism_{res.safe_id}.{fmt}")
     else:
         sdir = Path(ism_dir_or_result)
         res = load_ism_dir(sdir)
-        default_out = sdir / f"ism_{res.safe_id}.pdf"
+        default_out = sdir / f"ism_{res.safe_id}.{fmt}"
 
     out_p = Path(output_path) if output_path is not None else default_out
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -124,6 +125,7 @@ def plot_ism(
         fontweight="bold",
         loc="left",
         pad=10,
+        parse_math=False,
     )
     ax0.legend(loc="upper right", frameon=False, fontsize=8.5, ncol=2)
     ax0.grid(axis="y", color=SLATE_GRID, linestyle="--", linewidth=0.6, alpha=0.7)
@@ -279,12 +281,14 @@ def plot_validation_scatter(
     rho_val = metrics.get("spearman_r", float("nan"))
     rmse_val = metrics.get("rmse", float("nan"))
     r2_val = metrics.get("r2", float("nan"))
+    slope_val = metrics.get("cal_slope", float("nan"))
     ann = (
         f"n = {len(yt):,}\n"
         f"r = {r_val:.4f}\n"
         f"ρ = {rho_val:.4f}\n"
         f"RMSE = {rmse_val:.4f}\n"
-        f"R² = {r2_val:.4f}"
+        f"R² = {r2_val:.4f}\n"
+        f"slope = {slope_val:.3f}"
     )
     ax.text(
         0.04,

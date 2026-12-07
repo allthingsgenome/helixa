@@ -223,13 +223,16 @@ def run_mutagenesis_fasta(
         list(motifs) if (motifs is not None) else (load_motifs(None) if scan_motifs else None)
     )
 
-    seen_ids: dict[str, int] = {}
+    used_ids: set[str] = set()
     results: list[ISMResult] = []
     for header, seq in records:
         base_id = sanitize_header(header)
-        count = seen_ids.get(base_id, 0) + 1
-        seen_ids[base_id] = count
-        unique_id = base_id if count == 1 else f"{base_id}_{count}"
+        unique_id = base_id
+        suffix = 2
+        while unique_id in used_ids:
+            unique_id = f"{base_id}_{suffix}"
+            suffix += 1
+        used_ids.add(unique_id)
 
         res = compute_ism(
             ensemble=ensemble,

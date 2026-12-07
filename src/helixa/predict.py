@@ -35,6 +35,7 @@ def predict_sequences(
         cols = ["sequence", "header", pred_col]
         if include_fold_std:
             cols.append("prediction_std")
+            cols.extend(f"fold_{fid}" for fid in ensemble.fold_ids)
         return pd.DataFrame(columns=cols)
 
     mean_preds, fold_preds = ensemble.predict(
@@ -128,7 +129,8 @@ def _load_vcf_variants(
                 )
 
             win_start = max(0, pos0 - half)
-            win_end = min(len(chrom_seq), win_start + window_size)
+            min_end = pos0 + len(ref_u)
+            win_end = min(len(chrom_seq), max(win_start + window_size, min_end))
             if win_end - win_start < window_size:
                 win_start = max(0, win_end - window_size)
             rel_pos = pos0 - win_start
@@ -136,7 +138,14 @@ def _load_vcf_variants(
 
             for alt_raw in alt_field.split(","):
                 alt_u = alt_raw.strip().upper()
-                if not alt_u or alt_u in {".", "*"}:
+                if (
+                    not alt_u
+                    or alt_u in {".", "*"}
+                    or alt_u.startswith("<")
+                    or "[" in alt_u
+                    or "]" in alt_u
+                ):
+                    logger.warning("Skipping symbolic/missing VCF ALT allele '%s' (%s)", alt_u, vid)
                     continue
                 alt_win = ref_win[:rel_pos] + alt_u + ref_win[rel_pos + len(ref_u) :]
                 meta_rows.append(
@@ -262,6 +271,9 @@ def score_variants(
     if output_path is not None:
         out_p = Path(output_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        sep = "," if out_p.name.lower().endswith(".csv") else "\t"
+        out_name = out_p.name.lower()
+        if out_name.endswith(".gz"):
+            out_name = out_name[:-3]
+        sep = "," if out_name.endswith(".csv") else "\t"
         out_df.to_csv(out_p, sep=sep, index=False)
     return out_df

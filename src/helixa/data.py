@@ -282,10 +282,9 @@ def load_tsv_dataset(
             fpath,
         )
 
-    raw_seqs = df[seq_col].astype(str).to_numpy()
-    non_empty_mask = np.array(
-        [bool("".join(s.split())) and s.lower() != "nan" for s in raw_seqs], dtype=bool
-    )
+    notna_mask = df[seq_col].notna().to_numpy(dtype=bool)
+    raw_seqs = df[seq_col].fillna("").astype(str).to_numpy()
+    non_empty_mask = notna_mask & np.array([bool("".join(s.split())) for s in raw_seqs], dtype=bool)
     n_dropped_empty = int((finite_mask & ~non_empty_mask).sum())
     if n_dropped_empty > 0:
         logger.warning("Dropped %d rows with empty sequences from %s", n_dropped_empty, fpath)
@@ -566,8 +565,8 @@ def _onehot_matrix_to_csr(
         mat = np.asarray(arr[int(idx)], dtype=np.float32)
         if channels_first:
             mat = mat.T  # (L, 4)
-        base_sum = mat.sum(axis=1)
-        nonzero = np.flatnonzero(base_sum > 0.5)
+        base_max = mat.max(axis=1)
+        nonzero = np.flatnonzero(base_max > 0.5)
         if nonzero.size == 0:
             encoded.append(np.empty(0, dtype=np.uint8))
             continue
@@ -575,7 +574,7 @@ def _onehot_matrix_to_csr(
         s1 = int(nonzero[-1]) + 1
         span = mat[s0:s1]
         codes = np.argmax(span, axis=1).astype(np.uint8)
-        codes[span.sum(axis=1) <= 0.5] = 4
+        codes[span.max(axis=1) <= 0.5] = 4
         if codes.shape[0] > seq_len:
             codes = codes[:seq_len]
         encoded.append(codes)
@@ -680,6 +679,8 @@ def load_dataset(
     seq_col: str = "sequence",
     target_col: str = "activity",
     feat_col: str | None = None,
+    sense_col: str | None = None,
+    feat_type_col: str | None = None,
     reference_fasta: Path | str | None = None,
     split_names: Sequence[str] | None = None,
     cell_type: str | None = None,
@@ -743,6 +744,8 @@ def load_dataset(
             seq_col=seq_col,
             target_col=target_col,
             feat_col=feat_col,
+            sense_col=sense_col,
+            feat_type_col=feat_type_col,
             adaptor_5p=adaptor_5p,
             adaptor_3p=adaptor_3p,
             seq_len=seq_len,

@@ -125,7 +125,7 @@ def paired_cluster_bootstrap_pearson(
 
     ci_low, ci_high = np.quantile(deltas, [0.025, 0.975])
     se = float(np.std(deltas, ddof=1)) if n_resamples > 1 else 0.0
-    p_two_sided = float(2.0 * min(np.mean(deltas <= 0.0), np.mean(deltas >= 0.0)))
+    p_two_sided = min(1.0, float(2.0 * min(np.mean(deltas <= 0.0), np.mean(deltas >= 0.0))))
     return {
         "n_clusters": k,
         "n_resamples": n_resamples,
