@@ -507,28 +507,120 @@ def _run_worker(src_dir: Path, cfg_path: Path) -> dict[str, Any]:
 
 def _run_gse_parity(
     base_src: Path, opt_src: Path, model_dir: Path, args: argparse.Namespace
-) -> None:
-    """Optional external GSE301246 dataset parity runner."""
-    if not any([args.gse_test_bed, args.gse_ism_tsv, args.gse_motif_tsv, args.gse_synth_tsv]):
-        return
+) -> list[str]:
+    """Optional external GSE301246 dataset parity runner; returns list of parity failures."""
+    has_bed = bool(args.gse_test_bed)
+    has_ref = bool(args.gse_ref_fasta)
+    if has_bed != has_ref:
+        raise ValueError("Both --gse-test-bed and --gse-ref-fasta must be provided together.")
+    tsv_specs = [
+        ("GSE301246 Saturated Mutagenesis ISM", args.gse_ism_tsv),
+        ("GSE301246 Motif Insertion Grammar", args.gse_motif_tsv),
+        ("GSE301246 Synthetic Promoters", args.gse_synth_tsv),
+    ]
+    active_tsvs = [(label, path) for label, path in tsv_specs if path]
+    if not has_bed and not active_tsvs:
+        return []
+
     print("\n## External GSE301246 Parity Check")
-    if args.gse_test_bed and args.gse_ref_fasta:
+    gse_failures: list[str] = []
+
+    if has_bed and has_ref:
         script = (
-            "import json, time; from helixa.data import load_bed_fasta_dataset; "
-            "from helixa.eval import evaluate_test_fold; from helixa.model import HelixaEnsemble; "
-            f"t0=time.perf_counter(); ens=HelixaEnsemble.from_pretrained({str(model_dir)!r}); "
-            f"b=load_bed_fasta_dataset({args.gse_test_bed!r}, {args.gse_ref_fasta!r}); "
-            "import tempfile; d=tempfile.mkdtemp(); m=evaluate_test_fold(ens, b, d); "
-            "print(json.dumps({'sec': time.perf_counter()-t0, 'metrics': m}))"
+            "import json, tempfile, time\n"
+            "from helixa.data import load_bed_fasta_dataset\n"
+            "from helixa.eval import evaluate_test_fold\n"
+            "from helixa.model import HelixaEnsemble\n"
+            "t0 = time.perf_counter()\n"
+            f"ens = HelixaEnsemble.from_pretrained({str(model_dir)!r})\n"
+            f"b = load_bed_fasta_dataset({args.gse_test_bed!r}, {args.gse_ref_fasta!r})\n"
+            "with tempfile.TemporaryDirectory() as d:\n"
+            "    m = evaluate_test_fold(ens, b, d)\n"
+            "print(json.dumps({'sec': time.perf_counter() - t0, 'metrics': m}))\n"
         )
         _, b_out = _time_cold_cmd(base_src, script, repeats=1)
         _, o_out = _time_cold_cmd(opt_src, script, repeats=1)
         bm, om = json.loads(b_out), json.loads(o_out)
+        b_frag = bm["metrics"]["fragment_all"]
+        o_frag = om["metrics"]["fragment_all"]
+        diff = max(
+            abs(float(b_frag[k]) - float(o_frag[k]))
+            for k in ("pearson_r", "spearman_r", "rmse", "r2")
+        )
+        ok = diff <= 1e-5
+        if not ok:
+            gse_failures.append(f"gse_test_bed: diff={diff:.3e} > 1e-5")
+        sp = float(bm["sec"]) / max(float(om["sec"]), 1e-6)
         print(
             f"- GSE301246 Test Fold: baseline={bm['sec']:.1f}s vs optimized={om['sec']:.1f}s "
-            f"| frag r: {bm['metrics']['fragment_all']['pearson_r']} vs "
-            f"{om['metrics']['fragment_all']['pearson_r']}"
+            f"({sp:.2f}x) | frag r: {b_frag['pearson_r']} vs {o_frag['pearson_r']} "
+            f"| max_diff={diff:.2e} | {'PASS' if ok else 'FAIL'}"
         )
+
+    with tempfile.TemporaryDirectory(prefix="helixa_gse_") as gse_tmp:
+        gse_dir = Path(gse_tmp)
+        for idx, (label, tsv_path) in enumerate(active_tsvs):
+            b_npy = gse_dir / f"base_{idx}.npy"
+            o_npy = gse_dir / f"opt_{idx}.npy"
+            tsv_script = (
+                "import json, time\n"
+                "import numpy as np\n"
+                "import pandas as pd\n"
+                "from scipy.stats import spearmanr\n"
+                "from helixa.model import HelixaEnsemble\n"
+                f"df = pd.read_csv({tsv_path!r}, sep='\\t')\n"
+                "lower_map = {str(c).lower(): c for c in df.columns}\n"
+                "seq_candidates = (\n"
+                "    'sequence', 'seq', 'oligo_sequence', 'dna_sequence', 'promoter_sequence'\n"
+                ")\n"
+                "seq_col = next((lower_map[k] for k in seq_candidates if k in lower_map), None)\n"
+                "if seq_col is None:\n"
+                "    raise ValueError(\n"
+                "        f'No sequence column found in {list(df.columns)}; '\n"
+                "        f'expected one of {seq_candidates}'\n"
+                "    )\n"
+                "seqs = df[seq_col].astype(str).tolist()\n"
+                "t0 = time.perf_counter()\n"
+                f"ens = HelixaEnsemble.from_pretrained({str(model_dir)!r})\n"
+                "preds = ens.predict(seqs, batch_size=256)\n"
+                "sec = time.perf_counter() - t0\n"
+                "np.save(__OUT_NPY__, preds)\n"
+                "y_candidates = ('log2rpm_k562', 'k562', 'activity', 'y', 'target')\n"
+                "y_col = next((lower_map[k] for k in y_candidates if k in lower_map), None)\n"
+                "rho = None\n"
+                "if y_col is not None:\n"
+                "    yv = pd.to_numeric(df[y_col], errors='coerce').to_numpy(dtype=np.float64)\n"
+                "    m = ~np.isnan(yv) & ~np.isnan(preds)\n"
+                "    if int(m.sum()) >= 2:\n"
+                "        rho = round(float(spearmanr(yv[m], preds[m]).statistic), 5)\n"
+                "print(json.dumps({'sec': sec, 'n': len(seqs), 'rho': rho}))\n"
+            )
+            _, b_out = _time_cold_cmd(
+                base_src, tsv_script.replace("__OUT_NPY__", repr(str(b_npy))), repeats=1
+            )
+            _, o_out = _time_cold_cmd(
+                opt_src, tsv_script.replace("__OUT_NPY__", repr(str(o_npy))), repeats=1
+            )
+            bm, om = json.loads(b_out), json.loads(o_out)
+            bp = np.load(b_npy)
+            op = np.load(o_npy)
+            diff = float(np.max(np.abs(bp - op))) if bp.size > 0 else 0.0
+            ok = bp.shape == op.shape and diff <= 1e-5
+            if not ok:
+                gse_failures.append(f"{label}: diff={diff:.3e} > 1e-5")
+            sp = float(bm["sec"]) / max(float(om["sec"]), 1e-6)
+            rho_s = (
+                f" | rho={bm['rho']} vs {om['rho']}"
+                if bm.get("rho") is not None
+                else ""
+            )
+            print(
+                f"- {label} (n={bm['n']}): baseline={bm['sec']:.2f}s vs "
+                f"optimized={om['sec']:.2f}s ({sp:.2f}x){rho_s} "
+                f"| max_diff={diff:.2e} | {'PASS' if ok else 'FAIL'}"
+            )
+
+    return gse_failures
 
 
 def main() -> int:
@@ -826,7 +918,7 @@ def main() -> int:
         sp = b_ms / max(o_ms, 1e-6)
         print(f"| `{label}` | {b_ms:,.1f} | {o_ms:,.1f} | **{sp:.2f}x** | {diff_s} | {status} |")
 
-    _run_gse_parity(base_src, opt_src, model_dir, args)
+    failures.extend(_run_gse_parity(base_src, opt_src, model_dir, args))
 
     if failures:
         print("\nFAILED PARITY CHECKS:")

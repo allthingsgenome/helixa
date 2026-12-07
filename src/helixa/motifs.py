@@ -36,11 +36,6 @@ _HIT_COLUMNS = [
     "role",
 ]
 
-_COMPILED_CACHE_MAX = 8
-_COMPILED_READONLY_CACHE: dict[
-    tuple[tuple[tuple[int, str, str], ...], float], CompiledMotifSet
-] = {}
-
 
 @dataclass(frozen=True)
 class MotifPWM:
@@ -124,6 +119,11 @@ def compile_motifs(
     return CompiledMotifSet(pseudocount=float(pseudocount), groups=tuple(groups))
 
 
+@functools.lru_cache(maxsize=8)
+def _compiled_bundled_motifs(pseudocount: float) -> CompiledMotifSet:
+    return compile_motifs(_load_bundled_motifs_cached(), pseudocount=pseudocount)
+
+
 def _get_or_compile_motifs(
     motifs: Sequence[MotifPWM] | CompiledMotifSet, pseudocount: float
 ) -> CompiledMotifSet:
@@ -134,19 +134,13 @@ def _get_or_compile_motifs(
             f"CompiledMotifSet was compiled with pseudocount={motifs.pseudocount}, "
             f"but scan_ism_with_motifs received pseudocount={pseudocount}."
         )
-    if motifs and all(not m.matrix.flags.writeable for m in motifs):
-        cache_key = (
-            tuple((id(m.matrix), m.name, m.alt_name) for m in motifs),
-            float(pseudocount),
-        )
-        cached = _COMPILED_READONLY_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-        compiled = compile_motifs(motifs, pseudocount=pseudocount)
-        if len(_COMPILED_READONLY_CACHE) >= _COMPILED_CACHE_MAX:
-            _COMPILED_READONLY_CACHE.clear()
-        _COMPILED_READONLY_CACHE[cache_key] = compiled
-        return compiled
+    if motifs:
+        bundled = _load_bundled_motifs_cached()
+        if len(motifs) == len(bundled) and all(
+            a is b and not a.matrix.flags.writeable
+            for a, b in zip(motifs, bundled, strict=True)
+        ):
+            return _compiled_bundled_motifs(float(pseudocount))
     return compile_motifs(motifs, pseudocount=pseudocount)
 
 

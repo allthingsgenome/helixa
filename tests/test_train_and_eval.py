@@ -8,6 +8,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pandas as pd
+import pytest
 
 from helixa.config import HelixaArchConfig
 from helixa.data import (
@@ -488,3 +489,33 @@ def test_evaluate_test_fold_sparse_and_negative_feat_ids_and_gzip(tmp_path: Path
     evaluate_test_fold(ens, b, eval_out, batch_size=8, num_workers=0)
     reloaded = pd.read_csv(eval_out / "predictions.tsv.gz", sep="\t")
     assert len(reloaded) == 16 and "y_pred" in reloaded.columns
+
+
+def test_loss_accum_dtype_avoids_mps_float64(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import torch
+
+    from helixa.train import _loss_accum_dtype, _train_fold_core
+
+    assert _loss_accum_dtype(torch.device("cpu")) == torch.float64
+    assert _loss_accum_dtype(torch.device("cuda")) == torch.float64
+    assert _loss_accum_dtype(torch.device("mps")) == torch.float32
+
+    # Exercise float32 loss accumulation end-to-end inside _train_fold_core
+    arch = _tiny_arch()
+    b = load_tsv_dataset(_synth_tsv(tmp_path / "mps_sim.tsv", n=16, seed=9), seq_len=arch.seq_len)
+    tcfg = TrainConfig(
+        epochs=1,
+        batch_size=8,
+        eval_batch_size=8,
+        num_workers=0,
+        bn_resync_batches=1,
+        final_bn_batches=1,
+        seed=11,
+    )
+    _, sum_fp64, _ = _train_fold_core(b, b, fold=0, arch_cfg=arch, train_cfg=tcfg, device="cpu")
+    monkeypatch.setattr("helixa.train._loss_accum_dtype", lambda _dev: torch.float32)
+    _, sum_fp32, _ = _train_fold_core(b, b, fold=0, arch_cfg=arch, train_cfg=tcfg, device="cpu")
+    assert abs(sum_fp32["history"][0]["train_loss"] - sum_fp64["history"][0]["train_loss"]) < 1e-4
+    assert sum_fp32["val_metrics"] == sum_fp64["val_metrics"]

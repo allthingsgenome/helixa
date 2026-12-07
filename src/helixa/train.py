@@ -220,6 +220,11 @@ def _predict_raw_csr(
     return out_all
 
 
+def _loss_accum_dtype(device: torch.device) -> torch.dtype:
+    """Select on-device loss accumulation dtype (Apple Silicon MPS lacks float64)."""
+    return torch.float32 if device.type == "mps" else torch.float64
+
+
 def _train_fold_core(
     train_data: CSRDatasetBundle,
     val_data: CSRDatasetBundle,
@@ -314,7 +319,8 @@ def _train_fold_core(
     stale = 0
     global_step = 0
     history: list[dict[str, Any]] = []
-    loss_accum = torch.zeros((), dtype=torch.float64, device=dev)
+    loss_accum_dtype = _loss_accum_dtype(dev)
+    loss_accum = torch.zeros((), dtype=loss_accum_dtype, device=dev)
 
     try:
         for epoch in range(1, train_cfg.epochs + 1):
@@ -383,7 +389,7 @@ def _train_fold_core(
                     torch._foreach_add_(ema_params, live_params, alpha=1.0 - decay)
 
                 bsz = int(y_b.shape[0])
-                loss_accum.add_(loss.detach().double() * float(bsz))
+                loss_accum.add_(loss.detach().to(loss_accum_dtype) * float(bsz))
                 n_seen += bsz
 
                 now = time.perf_counter()

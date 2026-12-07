@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 import torch
 from typer.testing import CliRunner
 
@@ -413,3 +414,53 @@ def test_cli_models_inspect_dir_and_pt_no_weight_load(tmp_path: Path) -> None:
     res_pt = runner.invoke(app, ["models", "--inspect", str(pt_path)])
     assert res_pt.exit_code == 0, res_pt.output
     assert json.loads(res_pt.output) == json.loads(expected_pt_json)
+
+
+def test_benchmark_script_gse_parity_flags_and_validation(tmp_path: Path) -> None:
+    import argparse
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_speedups.py"
+    spec = importlib.util.spec_from_file_location("benchmark_speedups", script_path)
+    assert spec is not None and spec.loader is not None
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    bundle = _create_mini_bundle(tmp_path / "mini_bundle")
+
+    # Passing --gse-test-bed without --gse-ref-fasta must raise ValueError (never silent no-op)
+    bad_args = argparse.Namespace(
+        gse_test_bed=str(tmp_path / "fake.bed"),
+        gse_ref_fasta=None,
+        gse_ism_tsv=None,
+        gse_motif_tsv=None,
+        gse_synth_tsv=None,
+    )
+    with pytest.raises(ValueError, match="gse-ref-fasta"):
+        bench._run_gse_parity(src_dir, src_dir, bundle, bad_args)
+
+    # All three TSV flags must execute real parity checks and return zero failures
+    tsv_paths: dict[str, Path] = {}
+    for name in ("ism", "motif", "synth"):
+        p = tmp_path / f"{name}.tsv"
+        p.write_text(
+            "sequence\tLog2RPM_K562\n"
+            + "\n".join(
+                f"{'ACGT' * (15 + i)}\t{0.5 + 0.3 * i:.3f}" for i in range(6)
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        tsv_paths[name] = p
+
+    ok_args = argparse.Namespace(
+        gse_test_bed=None,
+        gse_ref_fasta=None,
+        gse_ism_tsv=str(tsv_paths["ism"]),
+        gse_motif_tsv=str(tsv_paths["motif"]),
+        gse_synth_tsv=str(tsv_paths["synth"]),
+    )
+    gse_failures = bench._run_gse_parity(src_dir, src_dir, bundle, ok_args)
+    assert isinstance(gse_failures, list)
+    assert gse_failures == []

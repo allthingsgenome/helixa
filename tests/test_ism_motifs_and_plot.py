@@ -331,10 +331,26 @@ def test_compiled_motif_scan_parity_tiebreaking_and_mutation_safety(tmp_path: Pa
     assert h_after["matched_seq"].tolist() == ["CCCC"]
 
     # Bundled motifs cached & read-only, plus .txt JASPAR via parse_jaspar_text
+    from helixa.motifs import _get_or_compile_motifs
+
     b1 = load_motifs(None)
     b2 = load_motifs(None)
     assert b1[0].matrix is b2[0].matrix
     assert not b1[0].matrix.flags.writeable
+    assert _get_or_compile_motifs(b1, 0.01) is _get_or_compile_motifs(b2, 0.01)
+
+    # Custom read-only MotifPWM must NOT rely on unsafe id(matrix) caching
+    ro_mat = np.array([[0.97, 0.01, 0.01, 0.01]] * 4, dtype=np.float64)  # AAAA
+    ro_mat.setflags(write=False)
+    ro_m = MotifPWM(name="RO_CUSTOM", alt_name="RO_CUSTOM", matrix=ro_mat, consensus="AAAA")
+    h_ro1 = scan_ism_with_motifs(test_s, test_imp, [ro_m], pwm_rel_threshold=0.9)
+    assert h_ro1["matched_seq"].tolist() == ["AAAA"]
+    ro_mat.setflags(write=True)
+    ro_mat[:] = np.array([[0.01, 0.97, 0.01, 0.01]] * 4, dtype=np.float64)  # CCCC (same id)
+    ro_mat.setflags(write=False)
+    h_ro2 = scan_ism_with_motifs(test_s, test_imp, [ro_m], pwm_rel_threshold=0.9)
+    assert h_ro2["matched_seq"].tolist() == ["CCCC"]
+
     txt_jaspar = tmp_path / "m.txt"
     txt_text = ">MA0001.1 TEST\nA [ 9 1 1 1 ]\nC [ 1 9 1 1 ]\nG [ 1 1 9 1 ]\nT [ 1 1 1 9 ]\n"
     txt_jaspar.write_text(txt_text, encoding="utf-8")
