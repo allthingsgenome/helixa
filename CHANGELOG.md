@@ -40,16 +40,13 @@ Implemented 36 result-preserving performance optimizations across every Helixa s
 
 ### Added
 
-- Reusable head-to-head parity and speedup benchmark harness (`scripts/benchmark_speedups.py`).
-- Controlled same-GPU single-fold A/B benchmark (`scripts/benchmark_fold_ab.py`, supporting local and Google Colab A100/L4 execution).
-- Full 5-fold K562 GSE301246 training & PARM head-to-head benchmark (`scripts/benchmark_k562_training.py`) and resumable Google Colab A100 orchestrator (`scripts/run_k562_benchmark_colab.py`).
-- Comprehensive unit, edge-case, and numerical parity tests across all optimized subsystems (65 tests).
+- Comprehensive unit, edge-case, and numerical parity tests across all optimized subsystems (55 tests covering lazy imports, encoding/loader edge cases, eval-cache invalidation, MPS/CUDA AMP guards, VCF `.fai`/streaming parity, motif tie-breaking/mutation safety, ISM super-batching, and `PolyCollection` plotting).
 
 ### Verified Speedup & Parity Benchmarks
 
-#### 1. CPU, CLI & Downstream Parity Benchmarks (`main` vs Optimized, `hf_release/helixa-k562`)
+#### 1. CPU, CLI & Downstream Parity Benchmarks (`v0.1.1` vs `v0.1.2`, `hf_release/helixa-k562`)
 
-Measured via `scripts/benchmark_speedups.py` on Linux CPU (Python 3.12.16, PyTorch 2.15.0; **24/24 parity checks PASS**):
+Measured head-to-head on Linux CPU (Python 3.12.16, PyTorch 2.15.0; **24/24 parity checks PASS**):
 
 | Workload | Baseline `main` (ms) | Optimized (ms) | Speedup | Max Diff |
 | :--- | ---: | ---: | ---: | --- |
@@ -78,7 +75,7 @@ Measured via `scripts/benchmark_speedups.py` on Linux CPU (Python 3.12.16, PyTor
 
 #### 2. Controlled Same-GPU Single-Fold A/B Benchmark (`NVIDIA A100-SXM4-40GB`)
 
-Measured via `scripts/benchmark_fold_ab.py` on GSE301246 Fold 0 (`train=3,100,291`, `val=761,658`, `test=771,323`, PyTorch `2.14.1+cu130`, `bfloat16` AMP):
+Measured head-to-head on GSE301246 Fold 0 (`train=3,100,291`, `val=761,658`, `test=771,323`, PyTorch `2.14.1+cu130`, `bfloat16` AMP):
 
 | Phase | Baseline `main` (s) | Optimized (s) | Same-GPU Speedup | Time Saved |
 | :--- | ---: | ---: | ---: | ---: |

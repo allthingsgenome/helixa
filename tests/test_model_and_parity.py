@@ -405,7 +405,7 @@ def test_standalone_submodule_calls_backwards_compatible() -> None:
 
 
 def test_helixa_k562_real_weights_eval_parity() -> None:
-    bundle_dir = Path("/home/carlos/dev/helixa/hf_release/helixa-k562")
+    bundle_dir = Path(__file__).resolve().parents[1] / "hf_release" / "helixa-k562"
     if not (bundle_dir / "config.json").exists():
         pytest.skip("Local hf_release/helixa-k562 bundle not present")
 

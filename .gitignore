@@ -19,6 +19,7 @@ venv/
 
 # Large local model release & run artifacts (published separately to Hugging Face Hub)
 hf_release/
+scripts/
 *.pt
 *.pth
 *.parm
