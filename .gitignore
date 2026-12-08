@@ -19,7 +19,6 @@ venv/
 
 # Large local model release & run artifacts (published separately to Hugging Face Hub)
 hf_release/
-scripts/
 *.pt
 *.pth
 *.parm
@@ -27,6 +26,16 @@ scripts/
 *.npz
 *.hdf5
 *.h5
+
+# Local scripts and script-specific tests (kept locally, not tracked)
+scripts/
+tests/scripts/
+tests/test_*_script.py
+tests/test_*_scripts.py
+tests/test_script_*.py
+tests/test_scripts_*.py
+tests/test_colab_*.py
+tests/test_benchmark_*.py
 
 # OS & editor files
 .DS_Store
