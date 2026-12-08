@@ -575,8 +575,8 @@ class ColabClient:
         except json.JSONDecodeError:
             return None
 
-    def budget_log_start(self, session: str, high_mem: bool) -> None:
-        flags = ["log-start", "--session", session, "--gpu", "A100"]
+    def budget_log_start(self, session: str, high_mem: bool, *, gpu: str = "A100") -> None:
+        flags = ["log-start", "--session", session, "--gpu", gpu]
         if high_mem:
             flags.append("--high-mem")
         try:
@@ -584,8 +584,8 @@ class ColabClient:
         except subprocess.TimeoutExpired:
             pass
 
-    def budget_log_probe(self, session: str, high_mem: bool) -> None:
-        flags = ["log-probe", "--session", session, "--gpu", "A100"]
+    def budget_log_probe(self, session: str, high_mem: bool, *, gpu: str = "A100") -> None:
+        flags = ["log-probe", "--session", session, "--gpu", gpu]
         if high_mem:
             flags.append("--high-mem")
         try:
@@ -1321,6 +1321,7 @@ def execute_remote_with_upkeep(
     probe_interval_sec: float,
     stop_below_ccu: float,
     stop_event: threading.Event,
+    gpu: str = "A100",
 ) -> tuple[int, str, bool]:
     """Stream ``colab exec --timeout 0`` while running live CCU upkeep & fold sync.
 
@@ -1382,7 +1383,7 @@ def execute_remote_with_upkeep(
             # Periodic CCU calibration probe & budget status printout
             if now >= next_probe_t:
                 next_probe_t = now + max(30.0, probe_interval_sec)
-                client.budget_log_probe(session, high_mem=high_mem)
+                client.budget_log_probe(session, high_mem=high_mem, gpu=gpu)
                 st = client.budget_status_json()
                 if st and "live" in st:
                     live = st["live"]
