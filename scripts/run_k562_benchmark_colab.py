@@ -5,8 +5,9 @@ Wraps ``scripts/benchmark_k562_training.py`` to run end-to-end on a remote Googl
 runtime via the ``google-colab-cli`` Apptainer container while integrating ``colab_budget.py``:
 
 - **Infinite A100 auto-acquisition (until acquired or Ctrl+C):** Retries ``colab new --gpu A100``
-  with bounded exponential backoff, verifies an actual A100 via ``nvidia-smi``, fails fast on
-  broken auth (401/403), and cleans up partial allocations on error so zero orphans leak CCUs.
+  every 30 seconds (configurable via ``--retry-interval-sec``, fixed interval without backoff),
+  verifies an actual A100 via ``nvidia-smi``, fails fast on broken auth (401/403), and cleans up
+  partial allocations on error so zero orphans leak CCUs.
 - **Timeout safety:** Uses ``--timeout 0`` on long-running ``colab exec`` (avoiding client-side
   idle-output aborts) paired with an outer host wall-clock cap (``--wall-timeout-sec``, default
   11h for Google AI Pro's 12h cap; set e.g. ``82800`` for Ultra 24h plans).
@@ -293,12 +294,6 @@ def is_disconnect_error(text: str) -> bool:
     return bool(DISCONNECT_ERROR_RE.search(text))
 
 
-def compute_retry_backoff(attempt: int, initial_sec: float, max_sec: float) -> float:
-    """Bounded exponential backoff for infinite A100 acquisition retries."""
-    base = initial_sec * (1.5 ** min(max(0, attempt - 1), 6))
-    return min(float(max_sec), float(base))
-
-
 def package_worktree_tarball(
     repo_root: Path,
     dest_tar_gz: Path,
@@ -509,14 +504,20 @@ class ColabClient:
         *,
         timeout: float | None = 120.0,
         input_text: str | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         cmd = self.colab_cmd(subargs)
+        env = None
+        if extra_env:
+            env = dict(os.environ)
+            env.update(extra_env)
         return subprocess.run(
             cmd,
             input=input_text,
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=env,
             check=False,
         )
 
@@ -612,20 +613,21 @@ def acquire_a100_session(
     *,
     session: str,
     high_mem: bool,
-    retry_initial_sec: float,
-    retry_max_sec: float,
+    retry_interval_sec: float,
     attempt_timeout_sec: float,
     probe_timeout_sec: float,
     max_attempts: int,
     allow_any_gpu: bool,
     stop_event: threading.Event,
 ) -> str:
-    """Infinitely retry ``colab new --gpu A100`` until an A100 is verified or Ctrl+C."""
+    """Infinitely retry ``colab new --gpu A100`` on a fixed interval until verified or Ctrl+C."""
     attempt = 0
     new_args = ["new", "-s", session, "--gpu", "A100"]
     if high_mem:
         new_args.append("--high-mem")
     tier_label = "A100 80GB (--high-mem)" if high_mem else "A100 40GB"
+    # Disable colab CLI's internal retry backoff so our fixed 30s loop controls cadence cleanly
+    single_try_env = {"COLAB_CLI_ASSIGN_RETRIES": "1"}
 
     while not stop_event.is_set():
         attempt += 1
@@ -640,7 +642,9 @@ def acquire_a100_session(
             flush=True,
         )
         try:
-            res = client.run_colab(new_args, timeout=attempt_timeout_sec)
+            res = client.run_colab(
+                new_args, timeout=attempt_timeout_sec, extra_env=single_try_env
+            )
             combined = f"{res.stdout}\n{res.stderr}".strip()
         except subprocess.TimeoutExpired:
             if stop_event.is_set():
@@ -652,11 +656,7 @@ def acquire_a100_session(
                 flush=True,
             )
             client.stop_session(session)
-            _interruptible_wait(
-                compute_retry_backoff(attempt, retry_initial_sec, retry_max_sec),
-                stop_event,
-                attempt,
-            )
+            _interruptible_wait(retry_interval_sec, stop_event, attempt)
             continue
 
         if stop_event.is_set():
@@ -677,11 +677,7 @@ def acquire_a100_session(
                 flush=True,
             )
             client.stop_session(session)
-            _interruptible_wait(
-                compute_retry_backoff(attempt, retry_initial_sec, retry_max_sec),
-                stop_event,
-                attempt,
-            )
+            _interruptible_wait(retry_interval_sec, stop_event, attempt)
             continue
 
         # Verify actual GPU hardware attached via nvidia-smi
@@ -696,11 +692,7 @@ def acquire_a100_session(
                 flush=True,
             )
             client.stop_session(session)
-            _interruptible_wait(
-                compute_retry_backoff(attempt, retry_initial_sec, retry_max_sec),
-                stop_event,
-                attempt,
-            )
+            _interruptible_wait(retry_interval_sec, stop_event, attempt)
             continue
 
         print(
@@ -1490,16 +1482,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Max A100 acquisition attempts (0 = retry INFINITELY until acquired or Ctrl+C).",
     )
     colab_grp.add_argument(
-        "--retry-initial-sec",
+        "--retry-interval-sec",
         type=float,
-        default=15.0,
-        help="Initial backoff seconds between A100 acquisition attempts.",
-    )
-    colab_grp.add_argument(
-        "--retry-max-sec",
-        type=float,
-        default=60.0,
-        help="Maximum backoff seconds between A100 acquisition attempts.",
+        default=30.0,
+        help="Fixed seconds to wait between failed A100 acquisition attempts (no backoff).",
     )
     colab_grp.add_argument(
         "--acquire-attempt-timeout",
@@ -1789,9 +1775,9 @@ def run_colab_orchestrator(
         print(f"  Auth / Session:   --auth={args.auth} -s {args.session}")
         print(f"  Target GPU:       A100 {'80GB (--high-mem)' if args.high_mem else '40GB'}")
         retry_desc = (
-            "INFINITE (Ctrl+C to stop)"
+            f"INFINITE every {args.retry_interval_sec:.0f}s (Ctrl+C to stop)"
             if args.max_acquire_attempts == 0
-            else str(args.max_acquire_attempts)
+            else f"{args.max_acquire_attempts} attempts every {args.retry_interval_sec:.0f}s"
         )
         print(f"  A100 retries:     {retry_desc}")
         print(
@@ -1872,8 +1858,7 @@ def run_colab_orchestrator(
                     cli,
                     session=args.session,
                     high_mem=args.high_mem,
-                    retry_initial_sec=args.retry_initial_sec,
-                    retry_max_sec=args.retry_max_sec,
+                    retry_interval_sec=args.retry_interval_sec,
                     attempt_timeout_sec=args.acquire_attempt_timeout,
                     probe_timeout_sec=120.0,
                     max_attempts=args.max_acquire_attempts,

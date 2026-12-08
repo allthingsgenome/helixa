@@ -71,9 +71,14 @@ def test_acquire_a100_retries_503_timeout_non_a100_and_stops_on_ctrl_c_or_auth()
             self.new_calls = 0
 
         def run_colab(
-            self, subargs: list[str], *, timeout: float | None = None
+            self,
+            subargs: list[str],
+            *,
+            timeout: float | None = None,
+            extra_env: dict[str, str] | None = None,
         ) -> subprocess.CompletedProcess[str]:
             assert subargs[0] == "new"
+            assert extra_env == {"COLAB_CLI_ASSIGN_RETRIES": "1"}
             self.new_calls += 1
             out = self.new_outcomes.pop(0)
             if isinstance(out, Exception):
@@ -107,21 +112,31 @@ def test_acquire_a100_retries_503_timeout_non_a100_and_stops_on_ctrl_c_or_auth()
             "NVIDIA A100-SXM4-40GB, 40960 MiB",
         ],
     )
-    gpu = mod.acquire_a100_session(
-        fake1,
-        session="s1",
-        high_mem=False,
-        retry_initial_sec=0.0,
-        retry_max_sec=0.0,
-        attempt_timeout_sec=5.0,
-        probe_timeout_sec=5.0,
-        max_attempts=0,  # infinite mode
-        allow_any_gpu=False,
-        stop_event=threading.Event(),
-    )
+    recorded_waits: list[float] = []
+    orig_wait = mod._interruptible_wait
+
+    def _spy_wait(delay_sec: float, stop_event: threading.Event, attempt: int) -> None:
+        recorded_waits.append(delay_sec)
+
+    mod._interruptible_wait = _spy_wait
+    try:
+        gpu = mod.acquire_a100_session(
+            fake1,
+            session="s1",
+            high_mem=False,
+            retry_interval_sec=30.0,
+            attempt_timeout_sec=5.0,
+            probe_timeout_sec=5.0,
+            max_attempts=0,  # infinite mode
+            allow_any_gpu=False,
+            stop_event=threading.Event(),
+        )
+    finally:
+        mod._interruptible_wait = orig_wait
     assert "A100" in gpu
     assert fake1.new_calls == 4
     assert len(fake1.stops) == 3  # 503 cleanup + timeout cleanup + T4 release
+    assert recorded_waits == [30.0, 30.0, 30.0]  # fixed 30s, never increases
     assert fake1.log_starts == [("s1", False)]
 
     # Scenario 2: Fatal 401 auth error must fail fast on attempt 1 (never spin infinitely)
@@ -136,8 +151,7 @@ def test_acquire_a100_retries_503_timeout_non_a100_and_stops_on_ctrl_c_or_auth()
             fake_auth,
             session="s_auth",
             high_mem=False,
-            retry_initial_sec=0.0,
-            retry_max_sec=0.0,
+            retry_interval_sec=0.0,
             attempt_timeout_sec=5.0,
             probe_timeout_sec=5.0,
             max_attempts=0,
@@ -152,7 +166,11 @@ def test_acquire_a100_retries_503_timeout_non_a100_and_stops_on_ctrl_c_or_auth()
 
     class _Infinite503Client(_FakeClient):
         def run_colab(
-            self, subargs: list[str], *, timeout: float | None = None
+            self,
+            subargs: list[str],
+            *,
+            timeout: float | None = None,
+            extra_env: dict[str, str] | None = None,
         ) -> subprocess.CompletedProcess[str]:
             calls_before_stop["n"] += 1
             if calls_before_stop["n"] >= 2:
@@ -165,8 +183,7 @@ def test_acquire_a100_retries_503_timeout_non_a100_and_stops_on_ctrl_c_or_auth()
             fake_inf,
             session="s_inf",
             high_mem=False,
-            retry_initial_sec=0.01,
-            retry_max_sec=0.02,
+            retry_interval_sec=0.01,
             attempt_timeout_sec=5.0,
             probe_timeout_sec=5.0,
             max_attempts=0,
@@ -275,7 +292,7 @@ def test_colab_wrapper_dry_run_and_validation(tmp_path: Path) -> None:
     )
     assert res.returncode == 0, res.stderr
     assert "DRY RUN" in res.stdout
-    assert "INFINITE (Ctrl+C to stop)" in res.stdout
+    assert "INFINITE every 30s (Ctrl+C to stop)" in res.stdout
     assert "colab exec --timeout 0" in res.stdout
     assert "--csr-dir /content/k562_csr" in res.stdout
     assert "--resume" in res.stdout
