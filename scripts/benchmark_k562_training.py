@@ -214,6 +214,8 @@ def _discover_bed_file(bed_dir: Path, split_name: str) -> Path | None:
     candidates = [
         f"GSE301246_v2_MH4_{split_name}.bed.gz",
         f"GSE301246_v2_MH4_{split_name}.bed",
+        f"GSE301246_PARM_Training_Library_v2_MH4_normalized_{split_name}.bed.gz",
+        f"GSE301246_PARM_Training_Library_v2_MH4_normalized_{split_name}.bed",
         f"{split_name}.bed.gz",
         f"{split_name}.bed",
     ]
@@ -548,16 +550,32 @@ def _compute_clustered_bootstrap_pair(
     return out
 
 
-def _load_external_predictions(path: Path, expected_len: int) -> np.ndarray:
-    if path.suffix.lower() == ".npy":
+def _load_external_predictions(
+    path: Path, expected_len: int, key: str | None = None
+) -> np.ndarray:
+    suf = path.suffix.lower()
+    if suf == ".npy":
         arr = np.load(path).reshape(-1).astype(np.float64)
+    elif suf == ".npz":
+        with np.load(path) as zf:
+            cands = (
+                [key]
+                if key
+                else ["pretrained_parm_ens", "y_pred", "pred", "parm_pred", "pretrained_parm_f0"]
+            )
+            chosen = next((k for k in cands if k in zf.files), None)
+            if chosen is None:
+                raise KeyError(
+                    f"Could not find prediction key {cands} in {path}; keys={list(zf.files)}"
+                )
+            arr = np.asarray(zf[chosen], dtype=np.float64).reshape(-1)
     else:
         df = pd.read_csv(path, sep="\t")
         lower_map = {str(c).lower(): c for c in df.columns}
-        cand = next(
-            (lower_map[k] for k in ("y_pred", "pred", "parm_pred", "prediction") if k in lower_map),
-            None,
+        cand_list = (
+            [key.lower()] if key else ["y_pred", "pred", "parm_pred", "prediction"]
         )
+        cand = next((lower_map[k] for k in cand_list if k in lower_map), None)
         if cand is None:
             raise KeyError(
                 f"Could not find prediction column in {path}; columns={list(df.columns)}"
@@ -587,47 +605,65 @@ def _evaluate_extra_gse_suites(
     from scipy.stats import pearsonr, spearmanr
 
     results: dict[str, Any] = {}
-    seq_cands = ("sequence", "seq", "oligo_sequence", "dna_sequence", "promoter_sequence")
-    y_cands = ("log2rpm_k562", "k562", "activity", "y", "target", "log2_activity")
+    seq_cands = (
+        "sequence",
+        "seq",
+        "query.seq",
+        "oligo_sequence",
+        "dna_sequence",
+        "promoter_sequence",
+    )
+    y_cands = (
+        "expression.normalized.log2rpm.k562.averaged",
+        "log2rpm_k562",
+        "k562",
+        "activity",
+        "y",
+        "target",
+        "log2_activity",
+    )
 
     if args.gse_ism_tsv:
         p = Path(args.gse_ism_tsv).resolve()
-        df = pd.read_csv(p, sep="\t")
-        seq_col = _find_col(df, seq_cands)
-        y_col = _find_col(df, y_cands)
-        if seq_col is None or y_col is None:
-            raise KeyError(f"ISM TSV {p} missing seq/target col; columns={list(df.columns)}")
-        seqs = df[seq_col].astype(str).tolist()
-        y_true = pd.to_numeric(df[y_col], errors="coerce").to_numpy(dtype=np.float64)
-        preds = ensemble.predict(seqs, batch_size=batch_size)
-        mask = np.isfinite(y_true) & np.isfinite(preds)
-
-        ism_res: dict[str, Any] = {
-            "n": int(mask.sum()),
-            "overall_pearson_r": (
-                round(float(pearsonr(y_true[mask], preds[mask])[0]), 5)
-                if int(mask.sum()) >= 2
-                else 0.0
-            ),
-            "overall_spearman_r": (
-                round(float(spearmanr(y_true[mask], preds[mask]).statistic), 5)
-                if int(mask.sum()) >= 2
-                else 0.0
-            ),
-        }
-        prom_col = _find_col(
-            df, ("promoter", "gene", "gene_name", "locus", "region", "feat", "promoter_name")
-        )
-        if prom_col is not None:
+        df = pd.read_csv(p, sep="\t", low_memory=False)
+        if (
+            "full_oligo" in df.columns
+            and "seq_type" in df.columns
+            and "expression.normalized.log2rpm.K562.averaged" in df.columns
+        ):
+            # Official GSE301246 Saturated Mutagenesis schema (WT-subtracted mutant deltas)
+            df = df.copy()
+            df["insert_full"] = df["full_oligo"].astype(str).str.extract(
+                r"aggtagcgaaccagtgat([ACGT]+)"
+            )
+            df["prom_seq_232"] = df["insert_full"].str[:232]
+            agg = df.dropna(subset=["prom_seq_232"]).groupby(
+                ["promoter", "seq_type", "mutation.position", "ref", "alt", "prom_seq_232"],
+                as_index=False,
+            ).agg(k562_mean=("expression.normalized.log2rpm.K562.averaged", "mean"))
+            preds = ensemble.predict(
+                agg["prom_seq_232"].astype(str).tolist(), batch_size=batch_size
+            )
+            agg["pred"] = preds
             per_prom: dict[str, dict[str, float]] = {}
             rs: list[float] = []
             rhos: list[float] = []
-            for pname, grp in df.groupby(prom_col):
-                idx = grp.index.to_numpy()
-                gm = np.isfinite(y_true[idx]) & np.isfinite(preds[idx])
+            n_mut_total = 0
+            for pname, grp in agg.groupby("promoter"):
+                wt_rows = grp[grp["seq_type"] == "WT"]
+                mut_rows = grp[grp["seq_type"] == "MUT"]
+                if wt_rows.empty or len(mut_rows) < 5:
+                    continue
+                yd = mut_rows["k562_mean"].to_numpy(dtype=np.float64) - float(
+                    wt_rows["k562_mean"].mean()
+                )
+                pd_arr = mut_rows["pred"].to_numpy(dtype=np.float64) - float(
+                    wt_rows["pred"].mean()
+                )
+                gm = np.isfinite(yd) & np.isfinite(pd_arr)
                 if int(gm.sum()) >= 3:
-                    pr = float(pearsonr(y_true[idx][gm], preds[idx][gm])[0])
-                    ps = float(spearmanr(y_true[idx][gm], preds[idx][gm]).statistic)
+                    pr = float(pearsonr(yd[gm], pd_arr[gm])[0])
+                    ps = float(spearmanr(yd[gm], pd_arr[gm]).statistic)
                     if math.isfinite(pr) and math.isfinite(ps):
                         per_prom[str(pname)] = {
                             "n": float(gm.sum()),
@@ -636,17 +672,91 @@ def _evaluate_extra_gse_suites(
                         }
                         rs.append(pr)
                         rhos.append(ps)
-            if rs:
-                ism_res["n_promoters"] = len(rs)
-                ism_res["mean_pearson_r"] = round(float(np.mean(rs)), 5)
-                ism_res["median_pearson_r"] = round(float(np.median(rs)), 5)
-                ism_res["mean_spearman_r"] = round(float(np.mean(rhos)), 5)
-                ism_res["per_promoter"] = per_prom
-        results["ism"] = ism_res
+                        n_mut_total += int(gm.sum())
+            ism_res: dict[str, Any] = {
+                "n": n_mut_total,
+                "n_promoters": len(rs),
+                "mean_pearson_r": round(float(np.mean(rs)), 5) if rs else 0.0,
+                "median_pearson_r": round(float(np.median(rs)), 5) if rs else 0.0,
+                "mean_spearman_r": round(float(np.mean(rhos)), 5) if rhos else 0.0,
+                "per_promoter": per_prom,
+            }
+            results["ism"] = ism_res
+        else:
+            seq_col = _find_col(df, seq_cands)
+            y_col = _find_col(df, y_cands)
+            if seq_col is None or y_col is None:
+                raise KeyError(f"ISM TSV {p} missing seq/target col; columns={list(df.columns)}")
+            seqs = df[seq_col].astype(str).tolist()
+            y_true = pd.to_numeric(df[y_col], errors="coerce").to_numpy(dtype=np.float64)
+            preds = ensemble.predict(seqs, batch_size=batch_size)
+            mask = np.isfinite(y_true) & np.isfinite(preds)
+
+            ism_res = {
+                "n": int(mask.sum()),
+                "overall_pearson_r": (
+                    round(float(pearsonr(y_true[mask], preds[mask])[0]), 5)
+                    if int(mask.sum()) >= 2
+                    else 0.0
+                ),
+                "overall_spearman_r": (
+                    round(float(spearmanr(y_true[mask], preds[mask]).statistic), 5)
+                    if int(mask.sum()) >= 2
+                    else 0.0
+                ),
+            }
+            prom_col = _find_col(
+                df, ("promoter", "gene", "gene_name", "locus", "region", "feat", "promoter_name")
+            )
+            if prom_col is not None:
+                per_prom = {}
+                rs = []
+                rhos = []
+                for pname, grp in df.groupby(prom_col):
+                    idx = grp.index.to_numpy()
+                    gm = np.isfinite(y_true[idx]) & np.isfinite(preds[idx])
+                    if int(gm.sum()) >= 3:
+                        pr = float(pearsonr(y_true[idx][gm], preds[idx][gm])[0])
+                        ps = float(spearmanr(y_true[idx][gm], preds[idx][gm]).statistic)
+                        if math.isfinite(pr) and math.isfinite(ps):
+                            per_prom[str(pname)] = {
+                                "n": float(gm.sum()),
+                                "pearson_r": round(pr, 5),
+                                "spearman_r": round(ps, 5),
+                            }
+                            rs.append(pr)
+                            rhos.append(ps)
+                if rs:
+                    ism_res["n_promoters"] = len(rs)
+                    ism_res["mean_pearson_r"] = round(float(np.mean(rs)), 5)
+                    ism_res["median_pearson_r"] = round(float(np.median(rs)), 5)
+                    ism_res["mean_spearman_r"] = round(float(np.mean(rhos)), 5)
+                    ism_res["per_promoter"] = per_prom
+            results["ism"] = ism_res
 
     if args.gse_motif_tsv:
         p = Path(args.gse_motif_tsv).resolve()
-        df = pd.read_csv(p, sep="\t")
+        df = pd.read_csv(p, sep="\t", low_memory=False)
+        if (
+            "experiment" in df.columns
+            and "inserted_relative_position" in df.columns
+            and "expression.normalized.log2rpm.K562.averaged" in df.columns
+        ):
+            # Official GSE301246 Motif Insertion barcode-aggregated schema
+            df = df.dropna(
+                subset=["sequence", "expression.normalized.log2rpm.K562.averaged"]
+            ).groupby(
+                [
+                    "experiment",
+                    "promoter",
+                    "inserted_motif",
+                    "inserted_relative_position",
+                    "condition",
+                    "sequence",
+                ],
+                dropna=False,
+                as_index=False,
+            ).agg(Log2RPM_K562=("expression.normalized.log2rpm.K562.averaged", "mean"))
         seq_col = _find_col(df, seq_cands)
         y_col = _find_col(df, y_cands)
         if seq_col is None or y_col is None:
@@ -669,14 +779,17 @@ def _evaluate_extra_gse_suites(
             ),
         }
         prom_col = _find_col(df, ("promoter", "background", "gene", "locus", "feat"))
-        tf_col = _find_col(df, ("motif", "tf", "motif_name", "inserted_motif"))
+        tf_col = _find_col(df, ("inserted_motif", "motif", "tf", "motif_name"))
         if prom_col is not None and tf_col is not None:
             pos_rs: list[float] = []
             pos_rhos: list[float] = []
-            for _, grp in df.groupby([prom_col, tf_col]):
+            sub_df = df.dropna(subset=[tf_col])
+            sub_df = sub_df[sub_df[tf_col].astype(str).str.strip().ne("")]
+            min_grp = 10 if "inserted_relative_position" in df.columns else 3
+            for _, grp in sub_df.groupby([prom_col, tf_col]):
                 idx = grp.index.to_numpy()
                 gm = np.isfinite(y_true[idx]) & np.isfinite(preds[idx])
-                if int(gm.sum()) >= 3:
+                if int(gm.sum()) >= min_grp:
                     pr = float(pearsonr(y_true[idx][gm], preds[idx][gm])[0])
                     ps = float(spearmanr(y_true[idx][gm], preds[idx][gm]).statistic)
                     if math.isfinite(pr) and math.isfinite(ps):
@@ -691,7 +804,17 @@ def _evaluate_extra_gse_suites(
 
     if args.gse_synth_tsv:
         p = Path(args.gse_synth_tsv).resolve()
-        df = pd.read_csv(p, sep="\t")
+        df = pd.read_csv(p, sep="\t", low_memory=False)
+        if (
+            "library" in df.columns
+            and "query.seq" in df.columns
+            and "expression.normalized.log2rpm.K562.averaged" in df.columns
+        ):
+            df = df.dropna(
+                subset=["query.seq", "expression.normalized.log2rpm.K562.averaged"]
+            ).groupby(["library", "query.seq"], as_index=False).agg(
+                Log2RPM_K562=("expression.normalized.log2rpm.K562.averaged", "mean")
+            )
         seq_col = _find_col(df, seq_cands)
         y_col = _find_col(df, y_cands)
         if seq_col is None or y_col is None:
@@ -715,8 +838,12 @@ def _evaluate_extra_gse_suites(
             return round(float(pearsonr(y_true[valid], preds[valid])[0]), 5)
 
         all_m = np.ones(len(seqs), dtype=bool)
-        short_m = lens <= 100
-        long_m = lens > 100
+        if "library" in df.columns:
+            short_m = (df["library"].astype(str) == "synthetic.promoters.short.70bp").to_numpy()
+            long_m = (df["library"].astype(str) == "synthetic.promoters.long.232bp").to_numpy()
+        else:
+            short_m = lens <= 100
+            long_m = lens > 100
         results["synthetic_promoters"] = {
             "n_all": int(len(seqs)),
             "n_short": int(short_m.sum()),
@@ -1266,7 +1393,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--parm-preds",
         type=Path,
         default=None,
-        help="Optional PARM test-fold predictions (.npy or .tsv[.gz]) for live paired bootstrap.",
+        help="Optional PARM test-fold predictions (.npy, .npz, or .tsv[.gz]) for live bootstrap.",
+    )
+    eval_grp.add_argument(
+        "--parm-preds-key",
+        type=str,
+        default=None,
+        help=(
+            "Optional array/column key inside --parm-preds "
+            "(.npz defaults to pretrained_parm_ens)."
+        ),
     )
     eval_grp.add_argument("--bootstrap-resamples", type=int, default=5000)
     eval_grp.add_argument("--gse-ism-tsv", type=Path, default=None)
@@ -1594,7 +1730,9 @@ def run_benchmark(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         # Optional live comparison against external PARM predictions
         if args.parm_preds is not None:
             parm_arr = _load_external_predictions(
-                Path(args.parm_preds).resolve(), expected_len=len(test_bundle)
+                Path(args.parm_preds).resolve(),
+                expected_len=len(test_bundle),
+                key=args.parm_preds_key,
             )
             print(f"[Eval] Running live clustered paired bootstrap vs PARM ({args.parm_preds})...")
             boot_vs_parm = _compute_clustered_bootstrap_pair(

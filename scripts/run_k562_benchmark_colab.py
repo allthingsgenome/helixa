@@ -973,6 +973,65 @@ def stage_workspace_and_deps(
                 raise RuntimeError(f"Failed unpacking resume checkpoints: {ures.stderr}")
 
 
+_GSE301246_DOWNLOAD_SCRIPT = """
+import pathlib, shutil, time, urllib.request
+
+GEO = "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE301nnn/GSE301246/suppl"
+FILES = [
+    (
+        f"{GEO}/GSE301246_PARM_Training_Library_v2_MH4_normalized_fold{k}.bed.gz",
+        f"GSE301246_v2_MH4_fold{k}.bed.gz",
+    )
+    for k in range(5)
+] + [
+    (
+        f"{GEO}/GSE301246_PARM_Training_Library_v2_MH4_normalized_test.bed.gz",
+        "GSE301246_v2_MH4_test.bed.gz",
+    ),
+    ("https://hgdownload.soe.ucsc.edu/goldenPath/hg19/bigZips/hg19.fa.gz", "hg19.fa.gz"),
+    (
+        f"{GEO}/GSE301246_Saturated_Mutagenesis_Validation_Library_Data.txt.gz",
+        "GSE301246_ISM_validation.txt.gz",
+    ),
+    (
+        f"{GEO}/GSE301246_Motif_Insertion_Validation_Library_Data.txt.gz",
+        "GSE301246_Motif_Insertion_Validation_Library_Data.txt.gz",
+    ),
+    (
+        f"{GEO}/GSE301246_Synthetic_Promoter_Libraries_Small_and_Large_Data.txt.gz",
+        "GSE301246_Synthetic_Promoter_Libraries_Small_and_Large_Data.txt.gz",
+    ),
+]
+root = pathlib.Path("/content/k562_data/gse301246")
+root.mkdir(parents=True, exist_ok=True)
+for url, name in FILES:
+    dst = root / name
+    if dst.exists() and dst.stat().st_size > 10_000:
+        print(f"  [gse-skip] {name} ({dst.stat().st_size / 1e6:.1f} MB)", flush=True)
+        continue
+    tmp = dst.with_suffix(dst.suffix + ".part")
+    for attempt in range(1, 4):
+        t0 = time.perf_counter()
+        try:
+            print(f"  [gse-dl {attempt}/3] {name} ...", flush=True)
+            req = urllib.request.Request(url, headers={"User-Agent": "helixa-bench/1.0"})
+            with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as out:
+                shutil.copyfileobj(resp, out, length=1024 * 1024)
+            tmp.replace(dst)
+            mb = dst.stat().st_size / 1e6
+            dt = max(time.perf_counter() - t0, 1e-3)
+            print(f"  [gse-ok] {name}: {mb:.1f} MB in {dt:.1f}s ({mb / dt:.1f} MB/s)", flush=True)
+            break
+        except Exception as exc:
+            tmp.unlink(missing_ok=True)
+            print(f"  [gse-warn] attempt {attempt} failed for {name}: {exc}", flush=True)
+            if attempt == 3:
+                raise
+            time.sleep(3 * attempt)
+print("GSE_DOWNLOAD_OK", flush=True)
+"""
+
+
 def stage_data_inputs(
     client: ColabClient,
     session: str,
@@ -980,6 +1039,38 @@ def stage_data_inputs(
 ) -> list[str]:
     """Upload any ``--local-*`` datasets and return remote CLI flags for benchmark script."""
     flags: list[str] = []
+
+    if args.download_gse301246:
+        print(
+            f"[{_utc_now()}] Downloading GSE301246 v2_MH4 + hg19 + validation libraries "
+            "directly on Colab VM (~1.5 GB over datacenter fiber)...",
+            flush=True,
+        )
+        res = client.exec_python(
+            session,
+            _GSE301246_DOWNLOAD_SCRIPT,
+            timeout_flag=0,
+            host_timeout=float(args.setup_timeout_sec),
+        )
+        if res.returncode != 0 or "GSE_DOWNLOAD_OK" not in res.stdout:
+            raise RuntimeError(
+                f"GSE301246 download failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+            )
+        gse_dir = f"{REMOTE_DATA_DIR}/gse301246"
+        flags.extend(
+            [
+                "--bed-dir",
+                gse_dir,
+                "--reference-fasta",
+                f"{gse_dir}/hg19.fa.gz",
+                "--gse-ism-tsv",
+                f"{gse_dir}/GSE301246_ISM_validation.txt.gz",
+                "--gse-motif-tsv",
+                f"{gse_dir}/GSE301246_Motif_Insertion_Validation_Library_Data.txt.gz",
+                "--gse-synth-tsv",
+                f"{gse_dir}/GSE301246_Synthetic_Promoter_Libraries_Small_and_Large_Data.txt.gz",
+            ]
+        )
 
     # Optional remote setup command (e.g. gsutil / hf download / wget) runs with --timeout 0
     if args.remote_setup_cmd:
@@ -1013,21 +1104,29 @@ def stage_data_inputs(
                 f"--remote-setup-cmd failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
             )
 
-    def _upload_dir(local_dir: Path, remote_subdir: str) -> str:
+    def _upload_dir(
+        local_dir: Path,
+        remote_subdir: str,
+        *,
+        allowed_suffixes: tuple[str, ...] | None = None,
+    ) -> str:
         ldir = local_dir.resolve()
         if not ldir.is_dir():
             raise FileNotFoundError(f"Local directory not found: {ldir}")
         rdir = f"{REMOTE_DATA_DIR}/{remote_subdir}"
         for f in sorted(ldir.iterdir()):
-            if f.is_file():
-                upload_file_resilient(
-                    client,
-                    session,
-                    f,
-                    f"{rdir}/{f.name}",
-                    chunk_mb=args.upload_chunk_mb,
-                    sync_timeout_sec=args.sync_timeout_sec,
-                )
+            if not f.is_file():
+                continue
+            if allowed_suffixes is not None and not f.name.lower().endswith(allowed_suffixes):
+                continue
+            upload_file_resilient(
+                client,
+                session,
+                f,
+                f"{rdir}/{f.name}",
+                chunk_mb=args.upload_chunk_mb,
+                sync_timeout_sec=args.sync_timeout_sec,
+            )
         return rdir
 
     def _upload_single(local_file: Path, remote_subdir: str) -> str:
@@ -1046,12 +1145,22 @@ def stage_data_inputs(
         return rpath
 
     if args.local_csr_dir:
-        flags.extend(["--csr-dir", _upload_dir(args.local_csr_dir, "csr")])
+        flags.extend(
+            [
+                "--csr-dir",
+                _upload_dir(args.local_csr_dir, "csr", allowed_suffixes=(".npy", ".json")),
+            ]
+        )
     elif args.remote_csr_dir:
         flags.extend(["--csr-dir", str(args.remote_csr_dir)])
 
     if args.local_bed_dir:
-        flags.extend(["--bed-dir", _upload_dir(args.local_bed_dir, "bed")])
+        flags.extend(
+            [
+                "--bed-dir",
+                _upload_dir(args.local_bed_dir, "bed", allowed_suffixes=(".bed", ".bed.gz")),
+            ]
+        )
     elif args.remote_bed_dir:
         flags.extend(["--bed-dir", str(args.remote_bed_dir)])
 
@@ -1082,6 +1191,9 @@ def stage_data_inputs(
             flags.extend([flag_name, _upload_single(lv, sub)])
         elif rv is not None:
             flags.extend([flag_name, str(rv)])
+
+    if args.parm_preds_key:
+        flags.extend(["--parm-preds-key", str(args.parm_preds_key)])
 
     return flags
 
@@ -1488,6 +1600,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     io_grp.add_argument("--no-reference-helixa", action="store_true")
     io_grp.add_argument(
+        "--download-gse301246",
+        action="store_true",
+        help=(
+            "Download GSE301246 v2_MH4 fold0..4 + test + hg19.fa.gz + ISM/Motif/Synthetic "
+            "validation files directly on Colab (~1.5 GB in <60s over datacenter fiber)."
+        ),
+    )
+    io_grp.add_argument(
         "--remote-setup-cmd",
         type=str,
         default=None,
@@ -1508,6 +1628,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     io_grp.add_argument("--remote-test-tsv", type=str, default=None)
     io_grp.add_argument("--local-parm-preds", type=Path, default=None)
     io_grp.add_argument("--remote-parm-preds", type=str, default=None)
+    io_grp.add_argument("--parm-preds-key", type=str, default=None)
     io_grp.add_argument("--local-gse-ism-tsv", type=Path, default=None)
     io_grp.add_argument("--remote-gse-ism-tsv", type=str, default=None)
     io_grp.add_argument("--local-gse-motif-tsv", type=Path, default=None)
@@ -1563,6 +1684,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def _validate_dataset_args(args: argparse.Namespace) -> None:
     has_any = any(
         [
+            args.download_gse301246,
             args.local_csr_dir,
             args.remote_csr_dir,
             args.local_bed_dir,
@@ -1573,7 +1695,7 @@ def _validate_dataset_args(args: argparse.Namespace) -> None:
     )
     if not has_any:
         raise ValueError(
-            "Provide a dataset source: --local-csr-dir / --remote-csr-dir, "
+            "Provide a dataset source: --download-gse301246, --local-csr-dir / --remote-csr-dir, "
             "--local-bed-dir / --remote-bed-dir (+ reference FASTA), or "
             "--local-train-tsv / --remote-train-tsv."
         )
@@ -1587,6 +1709,22 @@ def _validate_dataset_args(args: argparse.Namespace) -> None:
 
 def _preview_remote_data_flags(args: argparse.Namespace) -> list[str]:
     flags: list[str] = []
+    if args.download_gse301246:
+        gse_dir = f"{REMOTE_DATA_DIR}/gse301246"
+        flags.extend(
+            [
+                "--bed-dir",
+                gse_dir,
+                "--reference-fasta",
+                f"{gse_dir}/hg19.fa.gz",
+                "--gse-ism-tsv",
+                f"{gse_dir}/GSE301246_ISM_validation.txt.gz",
+                "--gse-motif-tsv",
+                f"{gse_dir}/GSE301246_Motif_Insertion_Validation_Library_Data.txt.gz",
+                "--gse-synth-tsv",
+                f"{gse_dir}/GSE301246_Synthetic_Promoter_Libraries_Small_and_Large_Data.txt.gz",
+            ]
+        )
     if args.local_csr_dir:
         flags.extend(["--csr-dir", f"{REMOTE_DATA_DIR}/csr"])
     elif args.remote_csr_dir:
@@ -1609,6 +1747,12 @@ def _preview_remote_data_flags(args: argparse.Namespace) -> list[str]:
         flags.extend(["--test-tsv", f"{REMOTE_DATA_DIR}/tsv/{args.local_test_tsv.name}"])
     elif args.remote_test_tsv:
         flags.extend(["--test-tsv", str(args.remote_test_tsv)])
+    if args.local_parm_preds:
+        flags.extend(["--parm-preds", f"{REMOTE_DATA_DIR}/extra/{args.local_parm_preds.name}"])
+    elif args.remote_parm_preds:
+        flags.extend(["--parm-preds", str(args.remote_parm_preds)])
+    if args.parm_preds_key:
+        flags.extend(["--parm-preds-key", str(args.parm_preds_key)])
     return flags
 
 

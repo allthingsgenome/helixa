@@ -286,3 +286,25 @@ def test_colab_wrapper_dry_run_and_validation(tmp_path: Path) -> None:
     bad_args = parser.parse_args(["--output-dir", str(tmp_path / "out"), "--dry-run"])
     with pytest.raises(ValueError, match="Provide a dataset source"):
         mod.run_colab_orchestrator(bad_args)
+
+    # --download-gse301246 + .npz PARM preds dry-run
+    fake_npz = tmp_path / "test_predictions.npz"
+    fake_npz.write_bytes(b"npz")
+    res2 = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--dry-run",
+            "--download-gse301246",
+            "--local-parm-preds",
+            str(fake_npz),
+            "--output-dir",
+            str(tmp_path / "out_gse"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res2.returncode == 0, res2.stderr
+    assert "--bed-dir /content/k562_data/gse301246" in res2.stdout
+    assert "--parm-preds /content/k562_data/extra/test_predictions.npz" in res2.stdout
