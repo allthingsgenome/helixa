@@ -1,6 +1,6 @@
 [workspace]
 name = "helixa"
-version = "0.1.1"
+version = "0.1.2"
 description = "Lightweight fragment-native deep learning model for human promoter activity prediction, in-silico mutagenesis, and regulatory grammar"
 channels = ["conda-forge"]
 platforms = ["linux-64"]

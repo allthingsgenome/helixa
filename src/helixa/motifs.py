@@ -460,7 +460,7 @@ def fetch_jaspar_human_core(
     """Download the JASPAR CORE vertebrates non-redundant MEME motif database."""
     dst = Path(output_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "helixa/0.1.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "helixa/0.1.2"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = resp.read()
     dst.write_bytes(data)
