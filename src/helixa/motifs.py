@@ -324,7 +324,9 @@ def _importance_from_deltas(
             )
         valid = codes < 4
         ref_vals = np.where(valid, arr[np.arange(seq_len), np.minimum(codes, 3)], 0.0)
-        return -(arr.sum(axis=1) - ref_vals) / np.where(valid, 3.0, 4.0)
+        return np.asarray(
+            -(arr.sum(axis=1) - ref_vals) / np.where(valid, 3.0, 4.0), dtype=np.float64
+        )
     raise ValueError(
         f"Expected ism_deltas of shape ({seq_len}, 4) or ({seq_len},), got {arr.shape}"
     )
